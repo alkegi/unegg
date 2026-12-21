@@ -18,12 +18,12 @@ pub fn decode_filename(use_area_code: bool, locale_code: Option<u16>, data: &[u8
     decoded.into_owned()
 }
 
-/// Normalize path separators to forward slash, strip leading slashes, and drop
-/// control characters (NUL, terminal escapes, newlines) that a crafted archive
-/// could smuggle into a filename.
+/// Normalize path separators to forward slash and drop control characters
+/// (NUL, terminal escapes, newlines) that a crafted archive could smuggle into
+/// a filename. Leading slashes are preserved so absolute paths are explicitly
+/// rejected by path-traversal checks during extraction.
 pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
-        .trim_start_matches('/')
         .chars()
         .filter(|c| !c.is_control())
         .collect()
@@ -34,9 +34,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_strips_separators_and_controls() {
+    fn normalize_replaces_backslashes_and_strips_controls() {
         assert_eq!(normalize_path("a\\b\\c"), "a/b/c");
-        assert_eq!(normalize_path("/leading"), "leading");
+        assert_eq!(normalize_path("/leading"), "/leading");
         // NUL and a terminal escape sequence are dropped.
         assert_eq!(normalize_path("ev\0il\x1b[2J"), "evil[2J");
     }
