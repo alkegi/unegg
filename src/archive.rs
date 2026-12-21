@@ -1,7 +1,14 @@
-use std::io::{self, Read, Seek, SeekFrom};
+//! EGG archive parsing: headers, entries, blocks, and relative path resolution.
+
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use crate::encoding;
 use crate::error::{EggError, EggResult};
+use crate::extract::{self, ExtractOptions};
+use crate::volume::{ArchiveReader, MultiVolumeReader};
 
 // Signatures
 const SIG_EGG_HEADER: u32 = 0x41474745;
@@ -19,6 +26,7 @@ const SIG_SKIP: u32 = 0xFFFF0000;
 const SIG_GLOBAL_ENCRYPT: u32 = 0x08D144A8;
 const SIG_POSIX_FILE_INFO: u32 = 0x1EE922E5;
 
+/// Windows/EGG directory attribute flag.
 pub const ATTR_DIRECTORY: u8 = 0x80;
 
 // Filename sub-header flag bits: 0x04 encrypted, 0x08 area-code, 0x10 relative
@@ -53,13 +61,46 @@ fn max_entries_for(total_size: u64) -> u64 {
     (total_size / MIN_ENTRY_ON_DISK + 16).min(MAX_ENTRIES)
 }
 
+/// Convert Windows FILETIME (100 ns ticks since 1601-01-01 UTC) to [`SystemTime`].
+/// Returns `None` for zero timestamps or values outside `SystemTime`'s range.
+pub(crate) fn filetime_to_systime(filetime_val: u64) -> Option<SystemTime> {
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    if filetime_val == 0 {
+        return None;
+    }
+    let total_secs = (filetime_val / TICKS_PER_SEC) as i128 - FILETIME_EPOCH_DIFF;
+    let nanos = ((filetime_val % TICKS_PER_SEC) * 100) as u32;
+    if total_secs >= 0 {
+        let secs = u64::try_from(total_secs).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+    } else {
+        // Negative Unix seconds + positive sub-second nanoseconds:
+        // e.g. total_secs = -1, nanos = 200_000_000 -> -0.8s before UNIX_EPOCH.
+        let abs_secs = u64::try_from(-total_secs).ok()?;
+        let sub = if nanos == 0 {
+            Duration::new(abs_secs, 0)
+        } else {
+            Duration::new(abs_secs - 1, 1_000_000_000 - nanos)
+        };
+        SystemTime::UNIX_EPOCH.checked_sub(sub)
+    }
+}
+
+/// Compression method stored in an EGG block header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompressionMethod {
+    /// No compression (method byte 0).
     Store,
+    /// Raw DEFLATE (method byte 1).
     Deflate,
+    /// Standard bzip2 (method byte 2).
     Bzip2,
+    /// AZO (method byte 3).
     Azo,
+    /// LZMA (method byte 4).
     Lzma,
+    /// Unrecognized method byte.
     Unknown(u8),
 }
 
@@ -75,6 +116,7 @@ impl CompressionMethod {
         }
     }
 
+    /// Human-readable compression method name.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Store => "Store",
@@ -93,13 +135,21 @@ impl std::fmt::Display for CompressionMethod {
     }
 }
 
+/// Encryption method stored in an EGG Encrypt Info sub-header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EncryptionMethod {
+    /// Traditional EGG 32-bit ZipCrypto (method byte 0).
     ZipCrypto,
+    /// WinZip AE-2 AES-128-CTR (method byte 1).
     Aes128,
+    /// WinZip AE-2 AES-256-CTR (method byte 2).
     Aes256,
+    /// KS X 3246 LEA-128-CTR (method byte 5).
     Lea128,
+    /// KS X 3246 LEA-256-CTR (method byte 6).
     Lea256,
+    /// Unrecognized encryption method byte.
     Unknown(u8),
 }
 
@@ -115,6 +165,7 @@ impl EncryptionMethod {
         }
     }
 
+    /// Human-readable encryption method name.
     pub fn name(&self) -> &'static str {
         match self {
             Self::ZipCrypto => "ZipCrypto",
@@ -139,29 +190,46 @@ impl EncryptionMethod {
     }
 }
 
+/// Per-file encryption metadata parsed from an Encrypt Info sub-header.
 #[derive(Debug, Clone)]
 pub struct EncryptInfo {
+    /// Encryption algorithm.
     pub method: EncryptionMethod,
+    /// Raw verifier/salt/footer payload bytes.
     pub data: Vec<u8>,
 }
 
+/// A single compressed data block belonging to an entry.
 #[derive(Debug, Clone)]
 pub struct EggBlock {
+    /// Compression algorithm used for this block.
     pub compression_method: CompressionMethod,
+    /// Declared uncompressed byte length of this block.
     pub uncompressed_size: u32,
+    /// Compressed byte length stored in the archive.
     pub compressed_size: u32,
+    /// Expected IEEE CRC-32 of this block's uncompressed bytes.
     pub crc32: u32,
+    /// Stream offset where this block's compressed bytes start.
     pub data_pos: u64,
 }
 
+/// One file or directory entry parsed from an EGG archive.
 #[derive(Debug, Clone)]
 pub struct EggFileEntry {
+    /// Normalized entry path (UTF-8, forward slashes, control characters stripped).
     pub file_name: String,
+    /// Archive-assigned numeric file identifier.
     pub file_id: u32,
+    /// Declared uncompressed byte length of the entry.
     pub uncompressed_size: u64,
+    /// Data blocks belonging to this entry.
     pub blocks: Vec<EggBlock>,
+    /// Optional per-entry encryption metadata.
     pub encrypt_info: Option<EncryptInfo>,
+    /// Modification time as Windows FILETIME (100 ns ticks since 1601-01-01 UTC).
     pub file_time: Option<u64>,
+    /// File attribute bitmask (`ATTR_DIRECTORY` = `0x80`).
     pub file_attr: u8,
     /// File ID of the entry holding this entry's parent-path prefix, set when
     /// the filename uses the relative-path flag (bit 4). Resolved into
@@ -170,26 +238,81 @@ pub struct EggFileEntry {
 }
 
 impl EggFileEntry {
+    /// Whether this entry represents a directory.
     pub fn is_directory(&self) -> bool {
         self.file_attr & ATTR_DIRECTORY != 0
     }
+
+    /// Whether this entry is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypt_info.is_some()
+    }
+
+    /// Total compressed byte size across all blocks belonging to this entry.
+    pub fn compressed_size(&self) -> u64 {
+        self.blocks
+            .iter()
+            .fold(0u64, |acc, b| acc.saturating_add(b.compressed_size as u64))
+    }
+
+    /// Modification timestamp converted to [`SystemTime`], if present and valid.
+    pub fn modified_time(&self) -> Option<SystemTime> {
+        self.file_time.and_then(filetime_to_systime)
+    }
 }
 
+/// Multi-volume linkage metadata from a Split Info prefix sub-header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitInfo {
+    /// Header ID of the previous volume (`0` for the first volume).
     pub prev_id: u32,
+    /// Header ID of the next volume (`0` for the last volume).
     pub next_id: u32,
 }
 
+/// A parsed EGG archive wrapping a seekable reader and its entry table.
 pub struct EggArchive<R: Read + Seek> {
+    /// Underlying seekable archive stream.
     pub reader: R,
+    /// Parsed entries in archive order.
     pub entries: Vec<EggFileEntry>,
+    /// Whether any entry in the archive is encrypted.
     pub is_encrypted: bool,
+    /// Whether blocks form a single continuous solid stream.
     pub is_solid: bool,
+    /// Archive header identifier.
     pub header_id: u32,
+    /// Split volume linkage metadata, if present.
     pub split_info: Option<SplitInfo>,
 }
 
+impl EggArchive<ArchiveReader> {
+    /// Open an EGG archive from a filesystem path, automatically discovering
+    /// and chaining multi-volume splits (`.vol1.egg`, `.vol2.egg`, ...).
+    pub fn open_path<P: AsRef<Path>>(path: P) -> EggResult<Self> {
+        let path = path.as_ref();
+        if let Some(mvr) = MultiVolumeReader::try_open(path)? {
+            return EggArchive::open(ArchiveReader::Split(mvr));
+        }
+        let file = File::open(path).map_err(EggError::CantOpenFile)?;
+        EggArchive::open(ArchiveReader::Single(BufReader::new(file)))
+    }
+
+    /// Number of backing volumes (`1` for a single file).
+    pub fn volume_count(&self) -> usize {
+        self.reader.volume_count()
+    }
+}
+
+impl EggArchive<Cursor<Vec<u8>>> {
+    /// Parse an EGG archive already loaded into memory.
+    pub fn from_bytes(data: Vec<u8>) -> EggResult<Self> {
+        EggArchive::open(Cursor::new(data))
+    }
+}
+
 impl<R: Read + Seek> EggArchive<R> {
+    /// Parse an EGG archive from any seekable reader.
     pub fn open(mut reader: R) -> EggResult<Self> {
         // Read EGG Header signature
         let sig = read_u32(&mut reader)?;
@@ -302,6 +425,116 @@ impl<R: Read + Seek> EggArchive<R> {
             split_info,
         })
     }
+
+    /// Slice of all entries in archive order.
+    pub fn entries(&self) -> &[EggFileEntry] {
+        &self.entries
+    }
+
+    /// Number of entries in the archive.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the archive contains zero entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether this is a solid archive.
+    pub fn is_solid(&self) -> bool {
+        self.is_solid
+    }
+
+    /// Whether any entry in this archive is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.is_encrypted
+    }
+
+    /// Verify `password` against the first encrypted entry in the archive.
+    pub fn verify_password(&self, password: &str) -> EggResult<bool> {
+        extract::verify_password(&self.entries, password)
+    }
+
+    /// Extract entry `index` into any [`Write`] sink, verifying decryption,
+    /// AE-2 HMAC, exact size, and CRC-32. Works for both non-solid and solid
+    /// archives (on solid archives, streams through the solid group and writes
+    /// only entry `index`).
+    pub fn extract_to<W: Write>(
+        &mut self,
+        index: usize,
+        writer: &mut W,
+        password: Option<&str>,
+    ) -> EggResult<()> {
+        extract::extract_entry_to(self, index, writer, password)
+    }
+
+    /// Decompress entry `index` into a `Vec<u8>`. Works for both non-solid and
+    /// solid archives; directory entries return an empty `Vec`.
+    pub fn read_entry(&mut self, index: usize, password: Option<&str>) -> EggResult<Vec<u8>> {
+        let entry = self.entries.get(index).ok_or(EggError::IndexOutOfBounds {
+            index,
+            len: self.entries.len(),
+        })?;
+        if entry.is_directory() {
+            return Ok(Vec::new());
+        }
+        let cap = usize::try_from(entry.uncompressed_size.min(64 * 1024 * 1024)).unwrap_or(0);
+        let mut out = Vec::with_capacity(cap);
+        self.extract_to(index, &mut out, password)?;
+        Ok(out)
+    }
+
+    /// Stream every non-directory entry through a caller-supplied writer
+    /// factory. Return `Ok(Some(writer))` to receive the entry's bytes or
+    /// `Ok(None)` to skip writing it (integrity/CRCs are still verified).
+    /// Works uniformly for both non-solid and solid archives in a single pass.
+    pub fn extract_with<F>(&mut self, password: Option<&str>, open_writer: F) -> EggResult<()>
+    where
+        F: FnMut(&EggFileEntry) -> EggResult<Option<Box<dyn Write>>>,
+    {
+        extract::extract_with(self, password, open_writer)
+    }
+
+    /// Verify every entry in the archive (decryption, AE-2 HMAC, decompression,
+    /// and CRC-32) without writing any files to disk.
+    pub fn test_all(&mut self, password: Option<&str>) -> EggResult<()> {
+        self.extract_with(password, |_| Ok(Some(Box::new(io::sink()))))
+    }
+
+    /// Extract all entries safely into `dest_dir`.
+    pub fn extract_all(
+        &mut self,
+        dest_dir: impl AsRef<Path>,
+        options: &ExtractOptions<'_>,
+    ) -> EggResult<()> {
+        extract::extract_all(self, dest_dir.as_ref(), options)
+    }
+
+    /// Extract entries matching `files` safely into `dest_dir`.
+    /// Returns the number of matched entries extracted.
+    pub fn extract_files(
+        &mut self,
+        dest_dir: impl AsRef<Path>,
+        files: &[String],
+        options: &ExtractOptions<'_>,
+    ) -> EggResult<usize> {
+        extract::extract_files(self, dest_dir.as_ref(), files, options)
+    }
+}
+
+/// Sum the uncompressed/compressed sizes and file count of a set of entries
+/// using saturating arithmetic so forged sizes cannot overflow.
+pub fn archive_totals(entries: &[EggFileEntry]) -> (u64, u64, u32) {
+    let mut total_uncompressed: u64 = 0;
+    let mut total_compressed: u64 = 0;
+    let mut count: u32 = 0;
+    for entry in entries {
+        total_uncompressed = total_uncompressed.saturating_add(entry.uncompressed_size);
+        total_compressed = total_compressed.saturating_add(entry.compressed_size());
+        count = count.saturating_add(1);
+    }
+    (total_uncompressed, total_compressed, count)
 }
 
 fn parse_file_entry<R: Read + Seek>(

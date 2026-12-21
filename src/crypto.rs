@@ -70,16 +70,6 @@ impl ZipCrypto {
         }
         last_byte == (stored_crc >> 24) as u8
     }
-
-    /// Encrypt data in-place.
-    /// encrypt: cipher = plain ^ keystream; update_keys(plain)
-    pub fn encrypt(&mut self, data: &mut [u8]) {
-        for b in data.iter_mut() {
-            let plain = *b;
-            *b = plain ^ self.decrypt_byte();
-            self.update_keys(plain);
-        }
-    }
 }
 
 impl Decryptor for ZipCrypto {

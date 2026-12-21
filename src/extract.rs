@@ -1,16 +1,65 @@
+//! Entry extraction: path safety, decompression dispatch, solid streaming, and
+//! integrity verification.
+
+use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::SystemTime;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 
 use crate::aes_ctr::AesCtrDecryptor;
-use crate::archive::{CompressionMethod, EggArchive, EggBlock, EggFileEntry, EncryptionMethod};
+use crate::archive::{
+    CompressionMethod, EggArchive, EggBlock, EggFileEntry, EncryptionMethod, filetime_to_systime,
+};
 use crate::crypto::{Decryptor, ZipCrypto};
 use crate::decompress;
 use crate::error::{EggError, EggResult};
 use crate::lea::LeaCtrDecryptor;
+
+/// How disk extraction behaves when a destination file already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum OverwritePolicy {
+    /// Overwrite existing regular files (pre-existing symlinks are always refused).
+    #[default]
+    Overwrite,
+    /// Leave existing regular files untouched and skip extraction of that entry.
+    Skip,
+    /// Fail with [`EggError::AlreadyExists`] if the destination file exists.
+    Error,
+}
+
+/// Options controlling extraction to disk.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractOptions<'a> {
+    /// Optional password for encrypted entries.
+    pub password: Option<&'a str>,
+    /// Policy when a destination file already exists.
+    pub overwrite: OverwritePolicy,
+}
+
+impl<'a> ExtractOptions<'a> {
+    /// Default extraction options (no password, overwrite existing regular files).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the decryption password.
+    pub fn password(mut self, password: Option<&'a str>) -> Self {
+        self.password = password;
+        self
+    }
+
+    /// Set the overwrite policy for existing destination files.
+    pub fn overwrite(mut self, policy: OverwritePolicy) -> Self {
+        self.overwrite = policy;
+        self
+    }
+}
 
 /// A file's decryptor plus, for AES/LEA, the material needed to verify the
 /// WinZip AE-2 HMAC-SHA1 authentication footer.
@@ -138,10 +187,6 @@ fn safe_rel_path(name: &str) -> EggResult<PathBuf> {
     Ok(rel)
 }
 
-/// Join an archive entry name onto `dest` safely, rejecting any attempt to
-/// escape the destination directory (`..`, absolute paths, Windows drive/UNC
-/// prefixes). The path is rebuilt from `Normal` components only, so the result
-/// is always contained within `dest`.
 #[cfg(test)]
 fn safe_join(dest: &Path, name: &str) -> EggResult<PathBuf> {
     Ok(dest.join(safe_rel_path(name)?))
@@ -152,10 +197,9 @@ fn prepare_dest_dir(dest_dir: &Path) -> EggResult<PathBuf> {
     fs::canonicalize(dest_dir).map_err(EggError::CantOpenDestFile)
 }
 
-/// Create parent directories for `rel` inside `canonical_dest`, checking each
-/// existing component so a pre-existing symlink pointing outside
-/// `canonical_dest` is caught before creating subdirectories through it.
-/// Returns the verified target path inside the canonicalized parent directory.
+/// Create parent directories for `rel` inside `canonical_dest`, refusing any
+/// pre-existing symlink component along the parent path so extraction cannot
+/// traverse or create subdirectories through symlinks.
 fn ensure_safe_parent(canonical_dest: &Path, rel: &Path, name: &str) -> EggResult<PathBuf> {
     let file_name = rel.file_name().ok_or(EggError::CorruptedFile)?;
     let mut cur = canonical_dest.to_path_buf();
@@ -169,25 +213,29 @@ fn ensure_safe_parent(canonical_dest: &Path, rel: &Path, name: &str) -> EggResul
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        let canon = fs::canonicalize(&cur).map_err(EggError::CantOpenDestFile)?;
-                        if !canon.starts_with(canonical_dest) {
-                            return Err(EggError::PathTraversal(name.to_string()));
-                        }
-                        cur = canon;
-                    } else if !meta.is_dir() {
+                        return Err(EggError::PathTraversal(name.to_string()));
+                    }
+                    if !meta.is_dir() {
                         return Err(EggError::CantOpenDestFile(io::Error::new(
                             io::ErrorKind::AlreadyExists,
                             "parent path exists and is not a directory",
                         )));
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if let Err(err) = fs::create_dir(&cur)
-                        && err.kind() != io::ErrorKind::AlreadyExists
-                    {
-                        return Err(EggError::CantOpenDestFile(err));
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta =
+                            fs::symlink_metadata(&cur).map_err(EggError::CantOpenDestFile)?;
+                        if meta.file_type().is_symlink() {
+                            return Err(EggError::PathTraversal(name.to_string()));
+                        }
+                        if !meta.is_dir() {
+                            return Err(EggError::CantOpenDestFile(err));
+                        }
                     }
-                }
+                    Err(err) => return Err(EggError::CantOpenDestFile(err)),
+                },
                 Err(e) => return Err(EggError::CantOpenDestFile(e)),
             }
         }
@@ -230,7 +278,14 @@ fn safe_create_dir(canonical_dest: &Path, name: &str) -> EggResult<()> {
     }
 }
 
-fn safe_create_file(canonical_dest: &Path, name: &str) -> EggResult<(PathBuf, fs::File)> {
+/// Create a regular file inside `canonical_dest`, refusing symlinks and
+/// applying `overwrite`. Returns `Ok(None)` when skipped under
+/// [`OverwritePolicy::Skip`].
+fn safe_create_file(
+    canonical_dest: &Path,
+    name: &str,
+    overwrite: OverwritePolicy,
+) -> EggResult<Option<(PathBuf, fs::File)>> {
     let rel = safe_rel_path(name)?;
     let safe_target = ensure_safe_parent(canonical_dest, &rel, name)?;
     match fs::symlink_metadata(&safe_target) {
@@ -240,13 +295,24 @@ fn safe_create_file(canonical_dest: &Path, name: &str) -> EggResult<(PathBuf, fs
                 "refusing to overwrite symlink",
             )));
         }
-        Ok(_) => {}
+        Ok(_) => match overwrite {
+            OverwritePolicy::Overwrite => {}
+            OverwritePolicy::Skip => return Ok(None),
+            OverwritePolicy::Error => return Err(EggError::AlreadyExists(safe_target)),
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(EggError::CantOpenDestFile(e)),
     }
 
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    match overwrite {
+        OverwritePolicy::Overwrite => {
+            opts.write(true).create(true).truncate(true);
+        }
+        OverwritePolicy::Skip | OverwritePolicy::Error => {
+            opts.write(true).create_new(true);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -254,10 +320,42 @@ fn safe_create_file(canonical_dest: &Path, name: &str) -> EggResult<(PathBuf, fs
             opts.custom_flags(O_NOFOLLOW);
         }
     }
-    let file = opts
-        .open(&safe_target)
-        .map_err(EggError::CantOpenDestFile)?;
-    Ok((safe_target, file))
+    let file = match opts.open(&safe_target) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match overwrite {
+            OverwritePolicy::Skip => return Ok(None),
+            OverwritePolicy::Error => return Err(EggError::AlreadyExists(safe_target)),
+            OverwritePolicy::Overwrite => return Err(EggError::CantOpenDestFile(e)),
+        },
+        Err(e) => return Err(EggError::CantOpenDestFile(e)),
+    };
+    Ok(Some((safe_target, file)))
+}
+
+/// File wrapper that sets `mtime` directly on the open file handle before
+/// closing, avoiding post-close path re-resolution (zero TOCTOU).
+struct MtimeFile {
+    file: fs::File,
+    mtime: Option<SystemTime>,
+}
+
+impl Write for MtimeFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for MtimeFile {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if let Some(st) = self.mtime {
+            let _ = self.file.set_modified(st);
+        }
+    }
 }
 
 /// The 10-byte AE-2 authentication footer follows salt + 2-byte verifier in the
@@ -334,8 +432,7 @@ fn setup_decryptor(entry: &EggFileEntry, password: Option<&str>) -> EggResult<Op
 
 /// Check `password` against the archive's encryption by verifying it on the
 /// first encrypted entry. Returns `Ok(false)` for a wrong password, `Ok(true)`
-/// if it matches or nothing is encrypted. Used to validate an interactively
-/// prompted password before extraction begins.
+/// if it matches or nothing is encrypted.
 pub fn verify_password(entries: &[EggFileEntry], password: &str) -> EggResult<bool> {
     for entry in entries {
         if entry.encrypt_info.is_some() {
@@ -357,55 +454,185 @@ fn validate_entry_rel_path(entry: &EggFileEntry) -> EggResult<PathBuf> {
     safe_rel_path(&entry.file_name)
 }
 
-pub fn extract_entry<R: Read + Seek>(
-    archive: &mut EggArchive<R>,
-    entry: &EggFileEntry,
-    dest_dir: &Path,
-    password: Option<&str>,
-    pipe_mode: bool,
-) -> EggResult<()> {
-    let _ = validate_entry_rel_path(entry)?;
+/// Shared `Vec<u8>` writer used to capture a single target entry from a solid
+/// stream without exposing interior mutability in public signatures.
+struct SharedVecWriter(Rc<RefCell<Vec<u8>>>);
 
+impl Write for SharedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn extract_nonsolid_entry_to<R: Read + Seek, W: Write>(
+    reader: &mut R,
+    entry: &EggFileEntry,
+    writer: &mut W,
+    password: Option<&str>,
+) -> EggResult<()> {
     if entry.is_directory() {
-        if !pipe_mode {
-            let canonical_dest = prepare_dest_dir(dest_dir)?;
-            safe_create_dir(&canonical_dest, &entry.file_name)?;
-        }
         return Ok(());
     }
 
     if entry.blocks.is_empty() {
-        // No blocks with a zero size is a legitimate empty file; a nonzero size
-        // means the block headers were lost, so refuse rather than write 0 bytes.
         if entry.uncompressed_size != 0 {
             return Err(EggError::CorruptedFile);
-        }
-        if !pipe_mode {
-            let canonical_dest = prepare_dest_dir(dest_dir)?;
-            let (target, _file) = safe_create_file(&canonical_dest, &entry.file_name)?;
-            if let Some(ft) = entry.file_time {
-                set_file_time(&target, ft);
-            }
         }
         return Ok(());
     }
 
-    let mut crypto = setup_decryptor(entry, password)?;
+    // Verify block uncompressed sizes sum to the declared entry size before
+    // emitting any bytes.
+    let block_total: u64 = entry
+        .blocks
+        .iter()
+        .try_fold(0u64, |acc, b| acc.checked_add(b.uncompressed_size as u64))
+        .ok_or(EggError::CorruptedFile)?;
+    if block_total != entry.uncompressed_size {
+        return Err(EggError::CorruptedFile);
+    }
 
-    // Verify the AE-2 authentication footer before creating any output, so a
-    // tampered encrypted file fails without leaving a file on disk.
+    let mut crypto = setup_decryptor(entry, password)?;
     if let Some(fc) = &crypto
         && let Some(auth) = &fc.auth
     {
-        verify_hmac(&mut archive.reader, entry, auth)?;
+        verify_hmac(reader, entry, auth)?;
     }
 
-    let (target_path, mut writer): (Option<PathBuf>, Box<dyn Write>) = if pipe_mode {
-        (None, Box::new(io::stdout()))
-    } else {
-        let canonical_dest = prepare_dest_dir(dest_dir)?;
-        let (target, file) = safe_create_file(&canonical_dest, &entry.file_name)?;
-        (Some(target), Box::new(file))
+    for block in &entry.blocks {
+        reader.seek(SeekFrom::Start(block.data_pos))?;
+        let mut bounded = (&mut *reader).take(block.compressed_size as u64);
+
+        let crypto_ref = crypto
+            .as_mut()
+            .map(|c| &mut *c.decryptor as &mut dyn Decryptor);
+        let crc = decompress_block(&mut bounded, writer, block, crypto_ref)?;
+
+        if crc != block.crc32 {
+            return Err(EggError::InvalidFileCrc {
+                expected: block.crc32,
+                got: crc,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract entry `index` directly into `writer`, verifying decryption, AE-2
+/// HMAC, exact uncompressed size, and CRC-32. Works for both non-solid and
+/// solid archives.
+pub fn extract_entry_to<R: Read + Seek, W: Write>(
+    archive: &mut EggArchive<R>,
+    index: usize,
+    writer: &mut W,
+    password: Option<&str>,
+) -> EggResult<()> {
+    let entry = archive
+        .entries
+        .get(index)
+        .ok_or(EggError::IndexOutOfBounds {
+            index,
+            len: archive.entries.len(),
+        })?
+        .clone();
+
+    if entry.is_directory() {
+        return Ok(());
+    }
+
+    if !archive.is_solid {
+        return extract_nonsolid_entry_to(&mut archive.reader, &entry, writer, password);
+    }
+
+    // Solid archive: stream the solid group once and capture only `index`.
+    let target_id = index;
+    let buf = Rc::new(RefCell::new(Vec::new()));
+    let mut cur_idx = 0usize;
+    let entries = archive.entries.clone();
+    extract_solid_with(archive, &entries, password, |_e| {
+        let idx = cur_idx;
+        cur_idx += 1;
+        if idx == target_id {
+            Ok(Some(Box::new(SharedVecWriter(Rc::clone(&buf)))))
+        } else {
+            Ok(None)
+        }
+    })?;
+    writer.write_all(&buf.borrow())?;
+    Ok(())
+}
+
+/// Extract a single non-solid entry safely into `dest_dir`.
+///
+/// Returns [`EggError::SolidArchive`] if called on a solid archive (use
+/// [`extract_all`], [`extract_files`], [`extract_with`], or [`extract_entry_to`]
+/// instead).
+pub fn extract_entry_to_dir<R: Read + Seek>(
+    archive: &mut EggArchive<R>,
+    index: usize,
+    dest_dir: &Path,
+    options: &ExtractOptions<'_>,
+) -> EggResult<()> {
+    if archive.is_solid {
+        return Err(EggError::SolidArchive);
+    }
+
+    let entry = archive
+        .entries
+        .get(index)
+        .ok_or(EggError::IndexOutOfBounds {
+            index,
+            len: archive.entries.len(),
+        })?
+        .clone();
+
+    let _ = validate_entry_rel_path(&entry)?;
+
+    let canonical_dest = prepare_dest_dir(dest_dir)?;
+    if entry.is_directory() {
+        return safe_create_dir(&canonical_dest, &entry.file_name);
+    }
+
+    if entry.blocks.is_empty() {
+        if entry.uncompressed_size != 0 {
+            return Err(EggError::CorruptedFile);
+        }
+        if let Some((_target, file)) =
+            safe_create_file(&canonical_dest, &entry.file_name, options.overwrite)?
+            && let Some(st) = entry.file_time.and_then(filetime_to_systime)
+        {
+            let _ = file.set_modified(st);
+        }
+        return Ok(());
+    }
+
+    // Verify block total & AE-2 HMAC before touching the filesystem.
+    let block_total: u64 = entry
+        .blocks
+        .iter()
+        .try_fold(0u64, |acc, b| acc.checked_add(b.uncompressed_size as u64))
+        .ok_or(EggError::CorruptedFile)?;
+    if block_total != entry.uncompressed_size {
+        return Err(EggError::CorruptedFile);
+    }
+
+    let mut crypto = setup_decryptor(&entry, options.password)?;
+    if let Some(fc) = &crypto
+        && let Some(auth) = &fc.auth
+    {
+        verify_hmac(&mut archive.reader, &entry, auth)?;
+    }
+
+    let Some((target, mut file)) =
+        safe_create_file(&canonical_dest, &entry.file_name, options.overwrite)?
+    else {
+        return Ok(());
     };
 
     let result = (|| {
@@ -416,7 +643,7 @@ pub fn extract_entry<R: Read + Seek>(
             let crypto_ref = crypto
                 .as_mut()
                 .map(|c| &mut *c.decryptor as &mut dyn Decryptor);
-            let crc = decompress_block(&mut bounded, &mut writer, block, crypto_ref)?;
+            let crc = decompress_block(&mut bounded, &mut file, block, crypto_ref)?;
 
             if crc != block.crc32 {
                 return Err(EggError::InvalidFileCrc {
@@ -425,278 +652,526 @@ pub fn extract_entry<R: Read + Seek>(
                 });
             }
         }
+        file.flush().map_err(EggError::CantOpenDestFile)?;
+        if let Some(st) = entry.file_time.and_then(filetime_to_systime) {
+            let _ = file.set_modified(st);
+        }
         Ok(())
     })();
 
-    drop(writer);
+    drop(file);
 
     if let Err(e) = result {
-        // Don't leave a partial / unverified file on disk.
-        if let Some(ref target) = target_path {
-            let _ = fs::remove_file(target);
+        let _ = fs::remove_file(&target);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Stream every non-directory entry through `open_writer`. Works uniformly for
+/// both non-solid and solid archives without writing to disk.
+///
+/// For each entry, `open_writer(entry)` is invoked in archive order:
+/// - Return `Ok(Some(writer))` to receive the decompressed bytes.
+/// - Return `Ok(None)` to skip writing the entry's bytes (for solid archives,
+///   per-block CRCs are still verified across the whole stream).
+pub fn extract_with<R: Read + Seek, F>(
+    archive: &mut EggArchive<R>,
+    password: Option<&str>,
+    mut open_writer: F,
+) -> EggResult<()>
+where
+    F: FnMut(&EggFileEntry) -> EggResult<Option<Box<dyn Write>>>,
+{
+    let entries = archive.entries.clone();
+    if archive.is_solid {
+        extract_solid_with(archive, &entries, password, |e| open_writer(e))
+    } else {
+        for entry in &entries {
+            if entry.is_directory() {
+                continue;
+            }
+            if let Some(mut writer) = open_writer(entry)? {
+                extract_nonsolid_entry_to(&mut archive.reader, entry, &mut writer, password)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extract all entries safely into `dest_dir`.
+pub fn extract_all<R: Read + Seek>(
+    archive: &mut EggArchive<R>,
+    dest_dir: &Path,
+    options: &ExtractOptions<'_>,
+) -> EggResult<()> {
+    if archive.is_solid {
+        let entries = archive.entries.clone();
+        extract_all_solid_to_dir(archive, &entries, dest_dir, options, None)?;
+        Ok(())
+    } else {
+        for i in 0..archive.entries.len() {
+            extract_entry_to_dir(archive, i, dest_dir, options)?;
+        }
+        Ok(())
+    }
+}
+
+/// Extract entries matching `files` safely into `dest_dir`.
+///
+/// Validates that every requested name matches at least one entry before
+/// writing any files (`Err(EggError::FileNotFound)` if unmatched). Returns the
+/// number of matched entries extracted.
+pub fn extract_files<R: Read + Seek>(
+    archive: &mut EggArchive<R>,
+    dest_dir: &Path,
+    files: &[String],
+    options: &ExtractOptions<'_>,
+) -> EggResult<usize> {
+    let indices = resolve_filter_indices(archive, files)?;
+    let count = indices.len();
+    if archive.is_solid {
+        let entries = archive.entries.clone();
+        extract_all_solid_to_dir(archive, &entries, dest_dir, options, Some(files))?;
+    } else {
+        for i in indices {
+            extract_entry_to_dir(archive, i, dest_dir, options)?;
+        }
+    }
+    Ok(count)
+}
+
+/// Pipe selected (or all) entries to `writer`, verifying all CRCs/HMACs.
+pub fn pipe_entries<R: Read + Seek, W: Write>(
+    archive: &mut EggArchive<R>,
+    files: Option<&[String]>,
+    password: Option<&str>,
+    writer: &mut W,
+) -> EggResult<()> {
+    if let Some(filter) = files {
+        let _ = resolve_filter_indices(archive, filter)?;
+    }
+
+    if !archive.is_solid {
+        let entries = archive.entries.clone();
+        for entry in &entries {
+            if entry.is_directory() || !should_extract(entry, files) {
+                continue;
+            }
+            let _ = validate_entry_rel_path(entry)?;
+            extract_nonsolid_entry_to(&mut archive.reader, entry, writer, password)?;
+        }
+        return Ok(());
+    }
+
+    // Solid pipe mode: validate all paths up front, then stream directly into
+    // `writer` for every matched entry (no disk files created).
+    let entries = archive.entries.clone();
+    for entry in &entries {
+        if !entry.is_directory() {
+            let _ = validate_entry_rel_path(entry)?;
+        }
+    }
+
+    extract_solid_with_borrowed(
+        archive,
+        &entries,
+        password,
+        |entry| should_extract(entry, files),
+        writer,
+    )
+}
+
+fn extract_all_solid_to_dir<R: Read + Seek>(
+    archive: &mut EggArchive<R>,
+    entries: &[EggFileEntry],
+    dest_dir: &Path,
+    options: &ExtractOptions<'_>,
+    filter: Option<&[String]>,
+) -> EggResult<()> {
+    let canonical_dest = prepare_dest_dir(dest_dir)?;
+
+    for entry in entries {
+        if entry.is_directory() {
+            if should_extract(entry, filter) {
+                safe_create_dir(&canonical_dest, &entry.file_name)?;
+            }
+        } else {
+            let _ = validate_entry_rel_path(entry)?;
+        }
+    }
+
+    let created = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+    let created_cb = Rc::clone(&created);
+    let overwrite = options.overwrite;
+
+    let res = extract_solid_with(archive, entries, options.password, move |entry| {
+        if !should_extract(entry, filter) {
+            return Ok(None);
+        }
+        let Some((path, file)) = safe_create_file(&canonical_dest, &entry.file_name, overwrite)?
+        else {
+            return Ok(None);
+        };
+        created_cb.borrow_mut().push(path);
+        Ok(Some(Box::new(MtimeFile {
+            file,
+            mtime: entry.file_time.and_then(filetime_to_systime),
+        })))
+    });
+
+    if let Err(e) = res {
+        for path in created.borrow().iter() {
+            let _ = fs::remove_file(path);
         }
         return Err(e);
     }
 
-    if let Some(ref target) = target_path
-        && let Some(ft) = entry.file_time
-    {
-        set_file_time(target, ft);
-    }
-
     Ok(())
 }
 
-pub fn extract_all<R: Read + Seek>(
-    archive: &mut EggArchive<R>,
-    dest_dir: &Path,
+struct SolidBlockRead {
+    file_idx: usize,
+    compressed_size: u32,
+    data_pos: u64,
+    method: CompressionMethod,
+}
+
+struct SolidLayout {
+    file_spans: Vec<(usize, u64)>,
+    crc_spans: Vec<(u64, u32)>,
+    block_reads: Vec<SolidBlockRead>,
+}
+
+fn collect_solid_layout(entries: &[EggFileEntry]) -> EggResult<SolidLayout> {
+    let mut file_spans: Vec<(usize, u64)> = Vec::new();
+    let mut crc_spans: Vec<(u64, u32)> = Vec::new();
+    let mut block_reads: Vec<SolidBlockRead> = Vec::new();
+
+    for (fi, entry) in entries.iter().enumerate() {
+        if entry.is_directory() {
+            continue;
+        }
+        file_spans.push((fi, entry.uncompressed_size));
+        for block in &entry.blocks {
+            crc_spans.push((block.uncompressed_size as u64, block.crc32));
+            block_reads.push(SolidBlockRead {
+                file_idx: fi,
+                compressed_size: block.compressed_size,
+                data_pos: block.data_pos,
+                method: block.compression_method,
+            });
+        }
+    }
+
+    // All blocks in one continuous solid stream must share the same compression
+    // method; mixed methods within a single solid group are malformed.
+    if let Some(first) = block_reads.first() {
+        let expected = first.method;
+        if block_reads.iter().any(|b| b.method != expected) {
+            return Err(EggError::CorruptedFile);
+        }
+    }
+
+    Ok(SolidLayout {
+        file_spans,
+        crc_spans,
+        block_reads,
+    })
+}
+
+fn read_solid_compressed<R: Read + Seek>(
+    reader: &mut R,
+    entries: &[EggFileEntry],
+    block_reads: &[SolidBlockRead],
     password: Option<&str>,
-    pipe_mode: bool,
+) -> EggResult<Vec<u8>> {
+    let mut all_compressed = Vec::new();
+    let mut current_file_idx = usize::MAX;
+    let mut crypto: Option<FileCrypto> = None;
+
+    for br in block_reads {
+        if br.file_idx != current_file_idx {
+            current_file_idx = br.file_idx;
+            crypto = setup_decryptor(&entries[br.file_idx], password)?;
+            if let Some(fc) = &crypto
+                && let Some(auth) = &fc.auth
+            {
+                verify_hmac(reader, &entries[br.file_idx], auth)?;
+            }
+        }
+
+        reader.seek(SeekFrom::Start(br.data_pos))?;
+        let want = br.compressed_size as u64;
+        let start = all_compressed.len();
+        if (&mut *reader).take(want).read_to_end(&mut all_compressed)? as u64 != want {
+            return Err(EggError::CorruptedFile);
+        }
+        if let Some(fc) = crypto.as_mut() {
+            fc.decryptor.decrypt(&mut all_compressed[start..]);
+        }
+    }
+
+    Ok(all_compressed)
+}
+
+fn decompress_solid_stream<W: Write>(
+    method: CompressionMethod,
+    all_compressed: &[u8],
+    total_uncompressed: u64,
+    sink: &mut W,
 ) -> EggResult<()> {
-    let entries: Vec<EggFileEntry> = archive.entries.clone();
-    if archive.is_solid {
-        extract_all_solid(archive, &entries, dest_dir, password, pipe_mode, None)
-    } else {
-        for entry in &entries {
-            extract_entry(archive, entry, dest_dir, password, pipe_mode)?;
+    let mut cursor = Cursor::new(all_compressed);
+    let len = all_compressed.len() as u64;
+    match method {
+        CompressionMethod::Store => {
+            io::copy(&mut cursor, sink).map_err(EggError::Io)?;
+        }
+        CompressionMethod::Deflate => {
+            decompress::deflate::extract_deflate(&mut cursor, sink, len, None)?;
+        }
+        CompressionMethod::Bzip2 => {
+            decompress::bzip2::extract_bzip2(&mut cursor, sink, len, None)?;
+        }
+        CompressionMethod::Lzma => {
+            decompress::lzma::extract_lzma(&mut cursor, sink, len, total_uncompressed, None)?;
+        }
+        CompressionMethod::Azo => {
+            decompress::azo::extract_azo(&mut cursor, sink, len, total_uncompressed, None)?;
+        }
+        CompressionMethod::Unknown(n) => return Err(EggError::UnknownCompressionMethod(n)),
+    }
+    Ok(())
+}
+
+/// Core solid extraction driver that invokes `open_writer(entry)` for each
+/// non-directory entry in archive order.
+fn extract_solid_with<R: Read + Seek, F>(
+    archive: &mut EggArchive<R>,
+    entries: &[EggFileEntry],
+    password: Option<&str>,
+    mut open_writer: F,
+) -> EggResult<()>
+where
+    F: FnMut(&EggFileEntry) -> EggResult<Option<Box<dyn Write>>>,
+{
+    let SolidLayout {
+        file_spans,
+        crc_spans,
+        block_reads,
+    } = collect_solid_layout(entries)?;
+
+    if block_reads.is_empty() {
+        if file_spans.iter().any(|&(_, size)| size != 0) {
+            return Err(EggError::CorruptedFile);
+        }
+        for &(fi, _) in &file_spans {
+            let _w = open_writer(&entries[fi])?;
+        }
+        return Ok(());
+    }
+
+    let all_compressed =
+        read_solid_compressed(&mut archive.reader, entries, &block_reads, password)?;
+    let method = block_reads[0].method;
+    let total_uncompressed: u64 = crc_spans
+        .iter()
+        .try_fold(0u64, |acc, &(size, _)| acc.checked_add(size))
+        .ok_or(EggError::CorruptedFile)?;
+
+    let mut sink = SolidSink::new(&file_spans, &crc_spans, entries, open_writer);
+    let outcome = (|| -> EggResult<()> {
+        decompress_solid_stream(method, &all_compressed, total_uncompressed, &mut sink)?;
+        sink.finish()
+    })();
+    if let Err(e) = outcome {
+        return Err(sink.take_error().unwrap_or(e));
+    }
+    Ok(())
+}
+
+/// Solid extraction driver for piping selected entries directly into a single
+/// borrowed `writer` without requiring `writer: 'static`.
+fn extract_solid_with_borrowed<R: Read + Seek, W: Write, P>(
+    archive: &mut EggArchive<R>,
+    entries: &[EggFileEntry],
+    password: Option<&str>,
+    mut predicate: P,
+    writer: &mut W,
+) -> EggResult<()>
+where
+    P: FnMut(&EggFileEntry) -> bool,
+{
+    let SolidLayout {
+        file_spans,
+        crc_spans,
+        block_reads,
+    } = collect_solid_layout(entries)?;
+
+    if block_reads.is_empty() {
+        if file_spans.iter().any(|&(_, size)| size != 0) {
+            return Err(EggError::CorruptedFile);
+        }
+        return Ok(());
+    }
+
+    let all_compressed =
+        read_solid_compressed(&mut archive.reader, entries, &block_reads, password)?;
+    let method = block_reads[0].method;
+    let total_uncompressed: u64 = crc_spans
+        .iter()
+        .try_fold(0u64, |acc, &(size, _)| acc.checked_add(size))
+        .ok_or(EggError::CorruptedFile)?;
+
+    let mut sink = BorrowedSolidSink {
+        file_spans: &file_spans,
+        crc_spans: &crc_spans,
+        entries,
+        predicate: &mut predicate,
+        writer,
+        file_idx: 0,
+        file_written: 0,
+        active: false,
+        file_open: false,
+        crc_idx: 0,
+        crc_written: 0,
+        hasher: crc32fast::Hasher::new(),
+        error: None,
+    };
+
+    let outcome = (|| -> EggResult<()> {
+        decompress_solid_stream(method, &all_compressed, total_uncompressed, &mut sink)?;
+        sink.finish()
+    })();
+    if let Err(e) = outcome {
+        return Err(sink.error.take().unwrap_or(e));
+    }
+    Ok(())
+}
+
+struct BorrowedSolidSink<'a, W: Write, P: FnMut(&EggFileEntry) -> bool> {
+    file_spans: &'a [(usize, u64)],
+    crc_spans: &'a [(u64, u32)],
+    entries: &'a [EggFileEntry],
+    predicate: &'a mut P,
+    writer: &'a mut W,
+    file_idx: usize,
+    file_written: u64,
+    active: bool,
+    file_open: bool,
+    crc_idx: usize,
+    crc_written: u64,
+    hasher: crc32fast::Hasher,
+    error: Option<EggError>,
+}
+
+impl<W: Write, P: FnMut(&EggFileEntry) -> bool> BorrowedSolidSink<'_, W, P> {
+    fn ensure_file_open(&mut self) {
+        if self.file_open {
+            return;
+        }
+        self.file_open = true;
+        let (fi, _) = self.file_spans[self.file_idx];
+        self.active = (self.predicate)(&self.entries[fi]);
+    }
+
+    fn advance_full_files(&mut self) {
+        while self.file_idx < self.file_spans.len() {
+            let (_, size) = self.file_spans[self.file_idx];
+            if self.file_written < size {
+                break;
+            }
+            self.ensure_file_open();
+            self.active = false;
+            self.file_idx += 1;
+            self.file_written = 0;
+            self.file_open = false;
+        }
+    }
+
+    fn finish(&mut self) -> EggResult<()> {
+        self.advance_full_files();
+        if self.file_idx != self.file_spans.len()
+            || self.crc_idx != self.crc_spans.len()
+            || self.crc_written != 0
+        {
+            return Err(EggError::CorruptedFile);
         }
         Ok(())
     }
 }
 
-pub fn extract_files<R: Read + Seek>(
-    archive: &mut EggArchive<R>,
-    dest_dir: &Path,
-    password: Option<&str>,
-    pipe_mode: bool,
-    files: &[String],
-) -> EggResult<()> {
-    let entries: Vec<EggFileEntry> = archive.entries.clone();
-    // Names the caller asked for that correspond to no entry at all.
-    let unmatched: Option<String> = files
-        .iter()
-        .find(|f| !entries.iter().any(|e| matches_filter(&e.file_name, f)))
-        .cloned();
+impl<W: Write, P: FnMut(&EggFileEntry) -> bool> Write for BorrowedSolidSink<'_, W, P> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let total = buf.len();
+        let mut rest = buf;
+        while !rest.is_empty() {
+            self.advance_full_files();
+            let Some(&(_, file_size)) = self.file_spans.get(self.file_idx) else {
+                self.error = Some(EggError::CorruptedFile);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "solid output exceeds declared uncompressed size",
+                ));
+            };
+            let Some(&(crc_size, crc32)) = self.crc_spans.get(self.crc_idx) else {
+                self.error = Some(EggError::CorruptedFile);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "solid output exceeds declared block size",
+                ));
+            };
+            self.ensure_file_open();
 
-    if archive.is_solid {
-        extract_all_solid(
-            archive,
-            &entries,
-            dest_dir,
-            password,
-            pipe_mode,
-            Some(files),
-        )?;
-    } else {
-        for entry in &entries {
-            if should_extract(entry, Some(files)) {
-                extract_entry(archive, entry, dest_dir, password, pipe_mode)?;
+            let rest_len = rest.len() as u64;
+            let file_need = (file_size - self.file_written).min(rest_len) as usize;
+            let crc_need = (crc_size - self.crc_written).min(rest_len) as usize;
+            let take = rest.len().min(file_need).min(crc_need);
+            let chunk = &rest[..take];
+            self.hasher.update(chunk);
+            if self.active {
+                self.writer.write_all(chunk)?;
+            }
+            self.file_written += take as u64;
+            self.crc_written += take as u64;
+            rest = &rest[take..];
+
+            if self.crc_written == crc_size {
+                let crc = std::mem::replace(&mut self.hasher, crc32fast::Hasher::new()).finalize();
+                if crc != crc32 {
+                    self.error = Some(EggError::InvalidFileCrc {
+                        expected: crc32,
+                        got: crc,
+                    });
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "solid block CRC mismatch",
+                    ));
+                }
+                self.crc_idx += 1;
+                self.crc_written = 0;
             }
         }
-    }
-    match unmatched {
-        Some(name) => Err(EggError::FileNotFound(name)),
-        None => Ok(()),
-    }
-}
-
-/// Solid archive extraction. The blocks form one continuous compressed stream
-/// (decompressor state carries across block boundaries), so it is decompressed
-/// as a unit and streamed through `SolidSink`, which routes each block's bytes
-/// to its file and verifies per-block CRC as bytes arrive. The decompressed
-/// output is not held in RAM; the compressed input is.
-fn extract_all_solid<R: Read + Seek>(
-    archive: &mut EggArchive<R>,
-    entries: &[EggFileEntry],
-    dest_dir: &Path,
-    password: Option<&str>,
-    pipe_mode: bool,
-    filter: Option<&[String]>,
-) -> EggResult<()> {
-    struct BlockRead {
-        file_idx: usize,
-        compressed_size: u32,
-        data_pos: u64,
-    }
-
-    // The solid stream is tiled two ways: output by entry (each file takes its
-    // own uncompressed_size) and integrity by block (each block's own size + CRC,
-    // one block spanning the whole group). Conflating them drops files that own
-    // no block.
-    let mut file_spans: Vec<(usize, u64)> = Vec::new();
-    let mut crc_spans: Vec<(u64, u32)> = Vec::new();
-    let mut block_reads: Vec<BlockRead> = Vec::new();
-
-    let canonical_dest = if !pipe_mode {
-        Some(prepare_dest_dir(dest_dir)?)
-    } else {
-        None
-    };
-
-    for (fi, entry) in entries.iter().enumerate() {
-        if entry.is_directory() {
-            // Only materialize directory entries that pass the filter; file
-            // parents are created on demand by the sink.
-            if let Some(ref cdest) = canonical_dest
-                && should_extract(entry, filter)
-            {
-                safe_create_dir(cdest, &entry.file_name)?;
-            }
-            continue;
-        }
-
-        // Validate the destination path up front so a path-traversal or
-        // trailing-slash non-directory entry fails cleanly before decompression.
-        let _ = validate_entry_rel_path(entry)?;
-
-        file_spans.push((fi, entry.uncompressed_size));
-        for block in &entry.blocks {
-            crc_spans.push((block.uncompressed_size as u64, block.crc32));
-            block_reads.push(BlockRead {
-                file_idx: fi,
-                compressed_size: block.compressed_size,
-                data_pos: block.data_pos,
-            });
-        }
+        Ok(total)
     }
 
-    if !block_reads.is_empty() {
-        // Read and decrypt every block into one compressed buffer (bounded by the
-        // archive's own size), maintaining per-file decryptor state and verifying
-        // each encrypted file's AE-2 authentication footer.
-        let mut all_compressed = Vec::new();
-        let mut current_file_idx = usize::MAX;
-        let mut crypto: Option<FileCrypto> = None;
-
-        for br in &block_reads {
-            if br.file_idx != current_file_idx {
-                current_file_idx = br.file_idx;
-                crypto = setup_decryptor(&entries[br.file_idx], password)?;
-                if let Some(fc) = &crypto
-                    && let Some(auth) = &fc.auth
-                {
-                    verify_hmac(&mut archive.reader, &entries[br.file_idx], auth)?;
-                }
-            }
-
-            archive.reader.seek(SeekFrom::Start(br.data_pos))?;
-            let want = br.compressed_size as u64;
-            let mut buf = Vec::new();
-            if (&mut archive.reader).take(want).read_to_end(&mut buf)? as u64 != want {
-                return Err(EggError::CorruptedFile);
-            }
-            if let Some(fc) = crypto.as_mut() {
-                fc.decryptor.decrypt(&mut buf);
-            }
-            all_compressed.extend_from_slice(&buf);
-        }
-
-        let method = entries
-            .iter()
-            .flat_map(|e| e.blocks.iter())
-            .next()
-            .map(|b| b.compression_method)
-            .unwrap_or(CompressionMethod::Store);
-
-        let total_uncompressed: u64 = crc_spans
-            .iter()
-            .try_fold(0u64, |acc, &(size, _)| acc.checked_add(size))
-            .ok_or(EggError::CorruptedFile)?;
-
-        let mut sink = SolidSink::new(
-            &file_spans,
-            &crc_spans,
-            entries,
-            canonical_dest.as_deref(),
-            filter,
-            pipe_mode,
-        );
-
-        let mut cursor = Cursor::new(&all_compressed);
-        let len = all_compressed.len() as u64;
-        let outcome = (|| -> EggResult<()> {
-            match method {
-                CompressionMethod::Store => {
-                    io::copy(&mut cursor, &mut sink).map_err(EggError::Io)?;
-                }
-                CompressionMethod::Deflate => {
-                    decompress::deflate::extract_deflate(&mut cursor, &mut sink, len, None)?;
-                }
-                CompressionMethod::Bzip2 => {
-                    decompress::bzip2::extract_bzip2(&mut cursor, &mut sink, len, None)?;
-                }
-                CompressionMethod::Lzma => {
-                    decompress::lzma::extract_lzma(
-                        &mut cursor,
-                        &mut sink,
-                        len,
-                        total_uncompressed,
-                        None,
-                    )?;
-                }
-                CompressionMethod::Azo => {
-                    decompress::azo::extract_azo(
-                        &mut cursor,
-                        &mut sink,
-                        len,
-                        total_uncompressed,
-                        None,
-                    )?;
-                }
-                CompressionMethod::Unknown(n) => return Err(EggError::UnknownCompressionMethod(n)),
-            }
-            sink.finish()
-        })();
-        if let Err(e) = outcome {
-            if !pipe_mode {
-                sink.cleanup();
-            }
-            return Err(sink.take_error().unwrap_or(e));
-        }
-    } else {
-        // A solid group with no data blocks at all: every regular entry must be
-        // empty, so a nonzero declared size means the blocks were lost.
-        if file_spans.iter().any(|&(_, size)| size != 0) {
-            return Err(EggError::CorruptedFile);
-        }
-        if let Some(ref cdest) = canonical_dest {
-            for &(fi, _) in &file_spans {
-                let entry = &entries[fi];
-                if !should_extract(entry, filter) {
-                    continue;
-                }
-                let (_path, _file) = safe_create_file(cdest, &entry.file_name)?;
-            }
-        }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
-
-    // Apply modification times (the sink already created every file).
-    if let Some(ref cdest) = canonical_dest {
-        for entry in entries {
-            if entry.is_directory() || !should_extract(entry, filter) {
-                continue;
-            }
-            if let Some(ft) = entry.file_time {
-                let rel = safe_rel_path(&entry.file_name)?;
-                let path = cdest.join(rel);
-                set_file_time(&path, ft);
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Streaming sink for solid decompression: splits one decompressed stream back
-/// into individual files by block boundary, verifying each block's CRC32 as it
+/// into individual files by entry boundary, verifying each block's CRC-32 as it
 /// completes and rejecting any output beyond the declared total (bomb guard).
-struct SolidSink<'a> {
-    file_spans: &'a [(usize, u64)], // (file_idx, uncompressed_size), output tiling
-    crc_spans: &'a [(u64, u32)],    // (uncompressed_size, crc32), integrity tiling
+struct SolidSink<'a, F>
+where
+    F: FnMut(&EggFileEntry) -> EggResult<Option<Box<dyn Write>>>,
+{
+    file_spans: &'a [(usize, u64)],
+    crc_spans: &'a [(u64, u32)],
     entries: &'a [EggFileEntry],
-    canonical_dest: Option<&'a Path>,
-    filter: Option<&'a [String]>,
-    pipe_mode: bool,
+    open_writer: F,
     file_idx: usize,
     file_written: u64,
     file_open: bool,
@@ -704,26 +1179,24 @@ struct SolidSink<'a> {
     crc_idx: usize,
     crc_written: u64,
     hasher: crc32fast::Hasher,
-    created: Vec<PathBuf>,
     error: Option<EggError>,
 }
 
-impl<'a> SolidSink<'a> {
+impl<'a, F> SolidSink<'a, F>
+where
+    F: FnMut(&EggFileEntry) -> EggResult<Option<Box<dyn Write>>>,
+{
     fn new(
         file_spans: &'a [(usize, u64)],
         crc_spans: &'a [(u64, u32)],
         entries: &'a [EggFileEntry],
-        canonical_dest: Option<&'a Path>,
-        filter: Option<&'a [String]>,
-        pipe_mode: bool,
+        open_writer: F,
     ) -> Self {
         SolidSink {
             file_spans,
             crc_spans,
             entries,
-            canonical_dest,
-            filter,
-            pipe_mode,
+            open_writer,
             file_idx: 0,
             file_written: 0,
             file_open: false,
@@ -731,7 +1204,6 @@ impl<'a> SolidSink<'a> {
             crc_idx: 0,
             crc_written: 0,
             hasher: crc32fast::Hasher::new(),
-            created: Vec::new(),
             error: None,
         }
     }
@@ -740,16 +1212,6 @@ impl<'a> SolidSink<'a> {
         self.error.take()
     }
 
-    /// Remove every file this sink created, so a mid-stream failure (a bad CRC,
-    /// a truncated stream) leaves nothing partial on disk.
-    fn cleanup(&self) {
-        for path in &self.created {
-            let _ = fs::remove_file(path);
-        }
-    }
-
-    /// Create the current file span's output (once), so even zero-length files
-    /// are materialized.
     fn ensure_file_open(&mut self) -> io::Result<()> {
         if self.file_open {
             return Ok(());
@@ -757,30 +1219,19 @@ impl<'a> SolidSink<'a> {
         self.file_open = true;
         let (fi, _) = self.file_spans[self.file_idx];
         let entry = &self.entries[fi];
-        if should_extract(entry, self.filter) {
-            self.writer = if self.pipe_mode {
-                Some(Box::new(io::stdout()))
-            } else {
-                let cdest = self
-                    .canonical_dest
-                    .ok_or_else(|| io::Error::other("missing canonical destination"))?;
-                let (path, file) = match safe_create_file(cdest, &entry.file_name) {
-                    Ok(res) => res,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.error = Some(e);
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
-                    }
-                };
-                self.created.push(path);
-                Some(Box::new(file))
-            };
+        match (self.open_writer)(entry) {
+            Ok(w) => {
+                self.writer = w;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.error = Some(e);
+                Err(io::Error::new(io::ErrorKind::InvalidData, msg))
+            }
         }
-        Ok(())
     }
 
-    /// Advance past any file spans that are already full (including zero-length
-    /// ones, which are created and closed without any bytes flowing through).
     fn advance_full_files(&mut self) -> io::Result<()> {
         while self.file_idx < self.file_spans.len() {
             let (_, size) = self.file_spans[self.file_idx];
@@ -788,7 +1239,7 @@ impl<'a> SolidSink<'a> {
                 break;
             }
             self.ensure_file_open()?;
-            self.writer = None; // flush/close
+            self.writer = None; // drop/flush/set_modified
             self.file_idx += 1;
             self.file_written = 0;
             self.file_open = false;
@@ -796,8 +1247,6 @@ impl<'a> SolidSink<'a> {
         Ok(())
     }
 
-    /// Ensure the whole declared stream was produced (no truncation), creating
-    /// any trailing zero-length files.
     fn finish(&mut self) -> EggResult<()> {
         self.advance_full_files().map_err(EggError::Io)?;
         if self.file_idx != self.file_spans.len()
@@ -810,19 +1259,24 @@ impl<'a> SolidSink<'a> {
     }
 }
 
-impl Write for SolidSink<'_> {
+impl<F> Write for SolidSink<'_, F>
+where
+    F: FnMut(&EggFileEntry) -> EggResult<Option<Box<dyn Write>>>,
+{
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let total = buf.len();
         let mut rest = buf;
         while !rest.is_empty() {
             self.advance_full_files()?;
             let Some(&(_, file_size)) = self.file_spans.get(self.file_idx) else {
+                self.error = Some(EggError::CorruptedFile);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "solid output exceeds declared uncompressed size",
                 ));
             };
             let Some(&(crc_size, crc32)) = self.crc_spans.get(self.crc_idx) else {
+                self.error = Some(EggError::CorruptedFile);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "solid output exceeds declared block size",
@@ -830,10 +1284,6 @@ impl Write for SolidSink<'_> {
             };
             self.ensure_file_open()?;
 
-            // Write the largest run bounded by both the current file span and the
-            // current CRC span, so file and integrity boundaries advance together.
-            // Clamp in u64 before narrowing so a >4 GiB span cannot truncate to 0
-            // (which would stall the loop) on a 32-bit target.
             let rest_len = rest.len() as u64;
             let file_need = (file_size - self.file_written).min(rest_len) as usize;
             let crc_need = (crc_size - self.crc_written).min(rest_len) as usize;
@@ -850,6 +1300,10 @@ impl Write for SolidSink<'_> {
             if self.crc_written == crc_size {
                 let crc = std::mem::replace(&mut self.hasher, crc32fast::Hasher::new()).finalize();
                 if crc != crc32 {
+                    self.error = Some(EggError::InvalidFileCrc {
+                        expected: crc32,
+                        got: crc,
+                    });
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "solid block CRC mismatch",
@@ -873,18 +1327,58 @@ impl Write for SolidSink<'_> {
 fn should_extract(entry: &EggFileEntry, filter: Option<&[String]>) -> bool {
     match filter {
         None => true,
-        Some(files) => files.iter().any(|f| matches_filter(&entry.file_name, f)),
+        Some(files) => files.iter().any(|f| entry_matches_filter(entry, f)),
     }
 }
 
-/// A filter matches an entry by exact name or as a parent directory, rather
-/// than by substring (which would also pull in unintended files).
-fn matches_filter(name: &str, pat: &str) -> bool {
-    let pat = pat.trim_end_matches('/');
-    name == pat
-        || name
-            .strip_prefix(pat)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Whether `entry` matches a requested filter name (exact path, or a directory
+/// prefix such as `subdir` / `subdir/` matching `subdir/file.txt`). A filter
+/// ending with `/` only matches directory entries or descendants under that
+/// directory, never a regular file with the same stem.
+pub fn entry_matches_filter(entry: &EggFileEntry, pat: &str) -> bool {
+    let norm_entry = entry.file_name.replace('\\', "/");
+    let norm_pat = pat.replace('\\', "/");
+    let entry_trimmed = norm_entry.trim_end_matches('/');
+
+    if let Some(dir_prefix) = norm_pat.strip_suffix('/') {
+        let dir_prefix = dir_prefix.trim_end_matches('/');
+        if dir_prefix.is_empty() {
+            return false;
+        }
+        (entry.is_directory() && entry_trimmed == dir_prefix)
+            || norm_entry
+                .strip_prefix(dir_prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        entry_trimmed == norm_pat
+            || norm_entry
+                .strip_prefix(norm_pat.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Return entry indices matching any of `files`. Fails with
+/// [`EggError::FileNotFound`] if any requested name matches no entry.
+pub fn resolve_filter_indices<R: Read + Seek>(
+    archive: &EggArchive<R>,
+    files: &[String],
+) -> EggResult<Vec<usize>> {
+    for name in files {
+        if !archive
+            .entries
+            .iter()
+            .any(|e| entry_matches_filter(e, name))
+        {
+            return Err(EggError::FileNotFound(name.clone()));
+        }
+    }
+    Ok(archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| files.iter().any(|f| entry_matches_filter(e, f)))
+        .map(|(i, _)| i)
+        .collect())
 }
 
 fn decompress_block<R: Read, W: Write>(
@@ -922,29 +1416,26 @@ fn decompress_block<R: Read, W: Write>(
     Ok(crc)
 }
 
-/// Convert Windows FILETIME to Unix timestamp and set file mtime.
-fn set_file_time(path: &Path, filetime_val: u64) {
-    const EPOCH_DIFF: i128 = 11_644_473_600;
-    const TICKS_PER_SEC: u64 = 10_000_000;
-
-    if filetime_val == 0 {
-        return;
-    }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return;
-    }
-
-    let total_secs = (filetime_val / TICKS_PER_SEC) as i128 - EPOCH_DIFF;
-    let nanos = ((filetime_val % TICKS_PER_SEC) * 100) as u32;
-    if let Ok(unix_secs) = i64::try_from(total_secs) {
-        let ft = filetime::FileTime::from_unix_time(unix_secs, nanos);
-        let _ = filetime::set_file_mtime(path, ft);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_entry(name: &str, is_dir: bool) -> EggFileEntry {
+        EggFileEntry {
+            file_name: name.to_string(),
+            file_id: 0,
+            uncompressed_size: 0,
+            blocks: Vec::new(),
+            encrypt_info: None,
+            file_time: None,
+            file_attr: if is_dir {
+                crate::archive::ATTR_DIRECTORY
+            } else {
+                0
+            },
+            parent_id: None,
+        }
+    }
 
     #[test]
     fn safe_join_keeps_normal_paths() {
@@ -953,7 +1444,6 @@ mod tests {
             safe_join(dest, "a/b/c.txt").unwrap(),
             Path::new("/out/a/b/c.txt")
         );
-        // CurDir components are ignored.
         assert_eq!(safe_join(dest, "./a/./b").unwrap(), Path::new("/out/a/b"));
     }
 
@@ -971,23 +1461,12 @@ mod tests {
     #[test]
     fn safe_join_rejects_traversal() {
         let dest = Path::new("/out");
-        assert!(matches!(
-            safe_join(dest, "../etc/passwd"),
-            Err(EggError::PathTraversal(_))
-        ));
-        assert!(matches!(
-            safe_join(dest, "a/../../etc/passwd"),
-            Err(EggError::PathTraversal(_))
-        ));
-        // A bare ".." that the old substring check missed.
-        assert!(matches!(
-            safe_join(dest, ".."),
-            Err(EggError::PathTraversal(_))
-        ));
-        assert!(matches!(
-            safe_join(dest, "a/.."),
-            Err(EggError::PathTraversal(_))
-        ));
+        for bad in ["../etc/passwd", "a/../../etc/passwd", "..", "a/.."] {
+            assert!(matches!(
+                safe_join(dest, bad),
+                Err(EggError::PathTraversal(_))
+            ));
+        }
     }
 
     #[test]
@@ -1001,22 +1480,29 @@ mod tests {
 
     #[test]
     fn filter_matches_exact_and_directory_only() {
-        assert!(matches_filter("dir/file.txt", "dir/file.txt")); // exact
-        assert!(matches_filter("dir/file.txt", "dir")); // parent dir
-        assert!(matches_filter("dir/file.txt", "dir/")); // trailing slash
-        assert!(!matches_filter("mydir/file.txt", "dir")); // not a substring match
-        assert!(!matches_filter("dir/file.txt.bak", "dir/file.txt")); // not a prefix match
+        let file = fake_entry("dir/file.txt", false);
+        let top = fake_entry("text.txt", false);
+        let dir = fake_entry("dir/", true);
+        let other = fake_entry("mydir/file.txt", false);
+        let bak = fake_entry("dir/file.txt.bak", false);
+
+        assert!(entry_matches_filter(&file, "dir/file.txt"));
+        assert!(!entry_matches_filter(&top, "text.txt/"));
+        assert!(entry_matches_filter(&file, "dir"));
+        assert!(entry_matches_filter(&file, "dir/"));
+        assert!(entry_matches_filter(&dir, "dir"));
+        assert!(entry_matches_filter(&dir, "dir/"));
+        assert!(!entry_matches_filter(&other, "dir"));
+        assert!(!entry_matches_filter(&bak, "dir/file.txt"));
     }
 
     #[test]
     fn limit_writer_caps_output() {
-        use std::io::Write;
         let mut sink = Vec::new();
         let mut w = decompress::LimitWriter::new(&mut sink, 4);
         assert!(w.write_all(b"abcd").is_ok());
         let mut sink2 = Vec::new();
         let mut w2 = decompress::LimitWriter::new(&mut sink2, 4);
-        // Writing more than the declared size fails instead of growing unbounded.
         assert!(w2.write_all(b"abcde").is_err());
     }
 }

@@ -1,5 +1,8 @@
+//! Multi-volume EGG archive reader and unified file/split reader wrapper.
+
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::{EggError, EggResult};
@@ -15,6 +18,48 @@ struct Segment {
     data_size: u64,
 }
 
+/// Unified seekable reader returned by [`crate::EggArchive::open_path`],
+/// transparently wrapping either a single `.egg` file or a multi-volume split.
+pub enum ArchiveReader {
+    /// Single-volume file reader.
+    Single(BufReader<File>),
+    /// Multi-volume split archive reader.
+    Split(MultiVolumeReader),
+}
+
+impl ArchiveReader {
+    /// Number of backing volumes (`1` for a single file).
+    pub fn volume_count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Split(mvr) => mvr.volume_count(),
+        }
+    }
+
+    /// Whether this archive spans multiple split volumes.
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::Split(_))
+    }
+}
+
+impl Read for ArchiveReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Single(r) => r.read(buf),
+            Self::Split(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for ArchiveReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Single(r) => r.seek(pos),
+            Self::Split(r) => r.seek(pos),
+        }
+    }
+}
+
 /// Reader that chains multiple EGG volumes into one contiguous stream.
 /// Continuation volume headers are transparently skipped.
 pub struct MultiVolumeReader {
@@ -26,13 +71,18 @@ pub struct MultiVolumeReader {
 
 impl MultiVolumeReader {
     /// Open a multi-volume archive starting from the first volume.
-    /// Returns None if the archive is not split.
-    pub fn try_open(first_path: &Path) -> EggResult<Option<Self>> {
+    ///
+    /// Returns `Ok(None)` if the file is not a split archive, or
+    /// `Err(EggError::NotFirstVolume)` if opened on a continuation volume
+    /// (`prev_id != 0`).
+    pub fn try_open<P: AsRef<Path>>(first_path: P) -> EggResult<Option<Self>> {
+        let first_path = first_path.as_ref();
         let mut file = File::open(first_path).map_err(EggError::CantOpenFile)?;
         let file_size = file.metadata().map_err(EggError::Io)?.len();
 
         let split = read_split_info(&mut file)?;
         let next_id = match split {
+            Some((prev, _)) if prev != 0 => return Err(EggError::NotFirstVolume),
             Some((_, next)) if next != 0 => next,
             _ => return Ok(None),
         };
@@ -53,10 +103,15 @@ impl MultiVolumeReader {
             _ => Path::new("."),
         };
 
+        // Index EGG header IDs in `dir` once (sorted by filename for
+        // deterministic resolution) so multi-volume lookup is O(F + V) rather
+        // than O(V * F).
+        let id_index = index_dir_header_ids(dir)?;
+
         // Reject cycles (incl. self-loops) and cap the chain length so a crafted
         // volume set can't spin forever, exhausting file descriptors and memory.
         const MAX_VOLUMES: usize = 10_000;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         if let Some(first_id) = quick_header_id(first_path) {
             seen.insert(first_id);
         }
@@ -69,8 +124,13 @@ impl MultiVolumeReader {
             if segments.len() >= MAX_VOLUMES {
                 return Err(EggError::CorruptedFile);
             }
-            let vol_path = find_volume_by_id(dir, next)?;
-            let mut vol_file = File::open(&vol_path).map_err(EggError::CantOpenFile)?;
+            let vol_path = id_index.get(&next).ok_or_else(|| {
+                EggError::CantOpenFile(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("split volume with ID {next:#010x} not found"),
+                ))
+            })?;
+            let mut vol_file = File::open(vol_path).map_err(EggError::CantOpenFile)?;
             let vol_size = vol_file.metadata().map_err(EggError::Io)?.len();
 
             let data_start = skip_continuation_header(&mut vol_file)?;
@@ -103,6 +163,7 @@ impl MultiVolumeReader {
         }))
     }
 
+    /// Number of volumes chained in this reader.
     pub fn volume_count(&self) -> usize {
         self.segments.len()
     }
@@ -186,25 +247,26 @@ fn quick_header_id(path: &Path) -> Option<u32> {
     Some(u32::from_le_bytes(buf[6..10].try_into().ok()?))
 }
 
-/// Scan directory for an EGG file with the given header_id.
-fn find_volume_by_id(dir: &Path, target_id: u32) -> EggResult<PathBuf> {
+/// Index all EGG files in `dir` by their 4-byte `header_id`, sorted by path
+/// so duplicate copies resolve deterministically.
+fn index_dir_header_ids(dir: &Path) -> EggResult<HashMap<u32, PathBuf>> {
+    let mut paths = Vec::new();
     for entry in fs::read_dir(dir).map_err(EggError::Io)? {
         let entry = entry.map_err(EggError::Io)?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if let Some(id) = quick_header_id(&path)
-            && id == target_id
-        {
-            return Ok(path);
+        if path.is_file() {
+            paths.push(path);
         }
     }
+    paths.sort();
 
-    Err(EggError::CantOpenFile(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("split volume with ID {target_id:#010x} not found"),
-    )))
+    let mut map = HashMap::new();
+    for path in paths {
+        if let Some(id) = quick_header_id(&path) {
+            map.entry(id).or_insert(path);
+        }
+    }
+    Ok(map)
 }
 
 /// Read split info (prev_id, next_id) from an EGG file's prefix section.
