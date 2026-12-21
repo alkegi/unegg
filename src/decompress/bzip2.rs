@@ -59,3 +59,35 @@ impl<R: Read> Read for DecryptingReader<'_, R> {
         Ok(n)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bzip2::Compression;
+    use bzip2::write::BzEncoder;
+    use std::io::Cursor;
+
+    #[test]
+    fn truncated_bzip2_rejected() {
+        let mut enc = BzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"hello bzip2 stream without eos").unwrap();
+        let full = enc.finish().unwrap();
+        let truncated = &full[..full.len() - 4];
+
+        let mut out = Vec::new();
+        let res = extract_bzip2(
+            &mut Cursor::new(truncated),
+            &mut out,
+            truncated.len() as u64,
+            None,
+        );
+        assert!(matches!(res, Err(EggError::Bzip2Failed(_))));
+    }
+
+    #[test]
+    fn empty_bzip2_rejected() {
+        let mut out = Vec::new();
+        let res = extract_bzip2(&mut Cursor::new(&[]), &mut out, 0, None);
+        assert!(matches!(res, Err(EggError::Bzip2Failed(_))));
+    }
+}

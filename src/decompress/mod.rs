@@ -6,6 +6,8 @@ pub mod store;
 
 use std::io::{self, Write};
 
+use crate::error::{EggError, EggResult};
+
 /// Writer wrapper that caps total output at a declared size, turning a
 /// decompression bomb (unbounded output from a small input) into an error.
 pub struct LimitWriter<W: Write> {
@@ -19,6 +21,17 @@ impl<W: Write> LimitWriter<W> {
             inner,
             remaining: limit,
         }
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    pub fn finish(self) -> EggResult<()> {
+        if self.remaining != 0 {
+            return Err(EggError::CorruptedFile);
+        }
+        Ok(())
     }
 }
 
@@ -37,5 +50,25 @@ impl<W: Write> Write for LimitWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_writer_detects_underflow() {
+        let mut sink = Vec::new();
+        let mut w = LimitWriter::new(&mut sink, 5);
+        w.write_all(b"abc").unwrap();
+        assert_eq!(w.remaining(), 2);
+        assert!(matches!(w.finish(), Err(EggError::CorruptedFile)));
+
+        let mut sink2 = Vec::new();
+        let mut w2 = LimitWriter::new(&mut sink2, 3);
+        w2.write_all(b"abc").unwrap();
+        assert_eq!(w2.remaining(), 0);
+        assert!(w2.finish().is_ok());
     }
 }

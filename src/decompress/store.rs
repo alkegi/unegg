@@ -17,7 +17,7 @@ pub fn extract_store<R: Read, W: Write>(
     let mut crypto = crypto;
 
     while remaining > 0 {
-        let to_read = (remaining as usize).min(BUF_SIZE);
+        let to_read = remaining.min(BUF_SIZE as u64) as usize;
         reader.read_exact(&mut buf[..to_read])?;
         if let Some(ref mut c) = crypto {
             c.decrypt(&mut buf[..to_read]);

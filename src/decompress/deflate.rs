@@ -24,7 +24,7 @@ pub fn extract_deflate<R: Read, W: Write>(
 
     loop {
         if in_avail == 0 && remaining > 0 {
-            let to_read = (remaining as usize).min(IN_BUF_SIZE);
+            let to_read = remaining.min(IN_BUF_SIZE as u64) as usize;
             reader.read_exact(&mut in_buf[..to_read])?;
             if let Some(ref mut c) = crypto {
                 c.decrypt(&mut in_buf[..to_read]);
@@ -58,9 +58,44 @@ pub fn extract_deflate<R: Read, W: Write>(
         }
 
         if in_avail == 0 && remaining == 0 && produced == 0 {
-            break;
+            return Err(EggError::InflateFailed(
+                "truncated deflate stream (missing end-of-stream marker)".into(),
+            ));
         }
     }
 
     Ok(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Cursor;
+
+    #[test]
+    fn truncated_deflate_rejected() {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"hello deflate stream without end").unwrap();
+        let full = enc.finish().unwrap();
+        // Chop off the final bytes so Status::StreamEnd is never reached.
+        let truncated = &full[..full.len() - 2];
+
+        let mut out = Vec::new();
+        let res = extract_deflate(
+            &mut Cursor::new(truncated),
+            &mut out,
+            truncated.len() as u64,
+            None,
+        );
+        assert!(matches!(res, Err(EggError::InflateFailed(_))));
+    }
+
+    #[test]
+    fn empty_deflate_rejected() {
+        let mut out = Vec::new();
+        let res = extract_deflate(&mut Cursor::new(&[]), &mut out, 0, None);
+        assert!(matches!(res, Err(EggError::InflateFailed(_))));
+    }
 }
