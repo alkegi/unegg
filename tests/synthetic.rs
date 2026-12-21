@@ -641,5 +641,361 @@ fn test_multivolume_store() {
     assert_eq!(std::fs::read(out_dir.join("file1.txt")).unwrap(), content1);
     assert_eq!(std::fs::read(out_dir.join("file2.txt")).unwrap(), content2);
 
+    // Seek overflow and before-start checks on MultiVolumeReader.
+    use std::io::{Seek, SeekFrom};
+    let mut mvr_seek = unegg::volume::MultiVolumeReader::try_open(&vol1_path)
+        .unwrap()
+        .unwrap();
+    assert!(mvr_seek.seek(SeekFrom::Current(-1)).is_err());
+    assert!(mvr_seek.seek(SeekFrom::End(i64::MIN)).is_err());
+    assert!(mvr_seek.seek(SeekFrom::Start(u64::MAX)).is_err());
+
     let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_solid_empty_blocks_pipe_mode_rejected() {
+    // Solid archive claiming nonzero file size but missing all block headers.
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345680);
+    solid_info(&mut buf);
+    end_marker(&mut buf);
+    file_header(&mut buf, 0, 42);
+    filename_subheader(&mut buf, b"missing_blocks.txt");
+    end_marker(&mut buf);
+    end_marker(&mut buf);
+
+    let mut archive = unegg::archive::EggArchive::open(Cursor::new(buf)).unwrap();
+    let tmpdir = std::env::temp_dir().join("unegg_test_solid_empty_pipe");
+    let res = unegg::extract::extract_all(&mut archive, &tmpdir, None, true);
+    assert!(matches!(res, Err(unegg::error::EggError::CorruptedFile)));
+}
+
+#[test]
+fn test_global_encrypt_rejected() {
+    const SIG_GLOBAL_ENCRYPT: u32 = 0x08D144A8;
+
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345681);
+    write_u32(&mut buf, SIG_GLOBAL_ENCRYPT);
+    write_u8(&mut buf, 0x00);
+    write_u16(&mut buf, 1);
+    write_u8(&mut buf, 2); // AES-256 method byte
+    end_marker(&mut buf);
+    end_marker(&mut buf);
+
+    let res = unegg::archive::EggArchive::open(Cursor::new(buf));
+    assert!(matches!(
+        res,
+        Err(unegg::error::EggError::UnsupportedEncryption(2))
+    ));
+
+    // Zero-sized global encrypt sub-header -> CorruptedFile.
+    let mut buf_zero = Vec::new();
+    egg_header(&mut buf_zero, 0x12345682);
+    write_u32(&mut buf_zero, SIG_GLOBAL_ENCRYPT);
+    write_u8(&mut buf_zero, 0x00);
+    write_u16(&mut buf_zero, 0);
+    end_marker(&mut buf_zero);
+
+    let res_zero = unegg::archive::EggArchive::open(Cursor::new(buf_zero));
+    assert!(matches!(
+        res_zero,
+        Err(unegg::error::EggError::CorruptedFile)
+    ));
+}
+
+#[test]
+fn test_split_info_short_size_rejected() {
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345683);
+    write_u32(&mut buf, SIG_SPLIT_INFO);
+    write_u8(&mut buf, 0x00);
+    write_u16(&mut buf, 4); // < 8 bytes
+    write_u32(&mut buf, 0);
+    end_marker(&mut buf);
+    end_marker(&mut buf);
+
+    assert!(matches!(
+        unegg::archive::EggArchive::open(Cursor::new(&buf)),
+        Err(unegg::error::EggError::CorruptedFile)
+    ));
+
+    let tmpdir = std::env::temp_dir().join("unegg_test_split_short");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    let path = tmpdir.join("short.egg");
+    std::fs::write(&path, &buf).unwrap();
+
+    assert!(matches!(
+        unegg::volume::MultiVolumeReader::try_open(&path),
+        Err(unegg::error::EggError::CorruptedFile)
+    ));
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_negative_posix_mtime() {
+    const SIG_POSIX_FILE_INFO: u32 = 0x1EE922E5;
+
+    let content = b"pre-1970";
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345684);
+    end_marker(&mut buf);
+    file_header(&mut buf, 0, content.len() as u64);
+    filename_subheader(&mut buf, b"old.txt");
+    write_u32(&mut buf, SIG_POSIX_FILE_INFO);
+    write_u8(&mut buf, 0x00);
+    write_u16(&mut buf, 20);
+    write_u32(&mut buf, 0o100644); // mode
+    write_u32(&mut buf, 1000); // uid
+    write_u32(&mut buf, 1000); // gid
+    buf.extend_from_slice(&(-86400i64).to_le_bytes()); // 1969-12-31 00:00:00 UTC
+    end_marker(&mut buf);
+    block_header(
+        &mut buf,
+        0,
+        content.len() as u32,
+        content,
+        compute_crc32(content),
+    );
+    end_marker(&mut buf);
+
+    let mut archive = unegg::archive::EggArchive::open(Cursor::new(buf)).unwrap();
+    assert_eq!(archive.entries[0].file_time, Some(116_443_872_000_000_000));
+
+    let tmpdir = std::env::temp_dir().join("unegg_test_neg_mtime");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    assert_eq!(std::fs::read(tmpdir.join("old.txt")).unwrap(), content);
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_limit_writer_underflow_rejected_on_extract() {
+    // Store block declares uncompressed_size = 100 but only has 5 bytes with
+    // matching CRC for those 5 bytes.
+    let content = b"short";
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345685);
+    end_marker(&mut buf);
+    file_header(&mut buf, 0, 100);
+    filename_subheader(&mut buf, b"short.txt");
+    end_marker(&mut buf);
+    block_header(&mut buf, 0, 100, content, compute_crc32(content));
+    end_marker(&mut buf);
+
+    let mut archive = unegg::archive::EggArchive::open(Cursor::new(buf)).unwrap();
+    let tmpdir = std::env::temp_dir().join("unegg_test_underflow");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    std::fs::create_dir_all(&tmpdir).unwrap();
+
+    let res = unegg::extract::extract_all(&mut archive, &tmpdir, None, false);
+    assert!(matches!(res, Err(unegg::error::EggError::CorruptedFile)));
+    assert!(!tmpdir.join("short.txt").exists());
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_truncated_deflate_and_bzip2_blocks_rejected() {
+    use bzip2::write::BzEncoder;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+
+    let payload = b"0123456789abcdef0123456789abcdef";
+
+    let mut d_enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    d_enc.write_all(payload).unwrap();
+    let d_full = d_enc.finish().unwrap();
+    let d_trunc = &d_full[..d_full.len() - 2];
+
+    let mut buf_d = Vec::new();
+    egg_header(&mut buf_d, 0x12345686);
+    end_marker(&mut buf_d);
+    file_header(&mut buf_d, 0, payload.len() as u64);
+    filename_subheader(&mut buf_d, b"trunc_deflate.bin");
+    end_marker(&mut buf_d);
+    block_header(
+        &mut buf_d,
+        1,
+        payload.len() as u32,
+        d_trunc,
+        compute_crc32(payload),
+    );
+    end_marker(&mut buf_d);
+
+    let tmpdir = std::env::temp_dir().join("unegg_test_trunc_streams");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    std::fs::create_dir_all(&tmpdir).unwrap();
+
+    let mut arch_d = unegg::archive::EggArchive::open(Cursor::new(buf_d)).unwrap();
+    let res_d = unegg::extract::extract_all(&mut arch_d, &tmpdir, None, false);
+    assert!(matches!(
+        res_d,
+        Err(unegg::error::EggError::InflateFailed(_))
+    ));
+
+    let mut b_enc = BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    b_enc.write_all(payload).unwrap();
+    let b_full = b_enc.finish().unwrap();
+    let b_trunc = &b_full[..b_full.len() - 4];
+
+    let mut buf_b = Vec::new();
+    egg_header(&mut buf_b, 0x12345687);
+    end_marker(&mut buf_b);
+    file_header(&mut buf_b, 0, payload.len() as u64);
+    filename_subheader(&mut buf_b, b"trunc_bzip2.bin");
+    end_marker(&mut buf_b);
+    block_header(
+        &mut buf_b,
+        2,
+        payload.len() as u32,
+        b_trunc,
+        compute_crc32(payload),
+    );
+    end_marker(&mut buf_b);
+
+    let mut arch_b = unegg::archive::EggArchive::open(Cursor::new(buf_b)).unwrap();
+    let res_b = unegg::extract::extract_all(&mut arch_b, &tmpdir, None, false);
+    assert!(matches!(res_b, Err(unegg::error::EggError::Bzip2Failed(_))));
+
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlink_parent_and_target_refused() {
+    use std::os::unix::fs::symlink;
+
+    let tmpdir = std::env::temp_dir().join("unegg_test_symlinks");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    let outside = tmpdir.join("outside");
+    let dest = tmpdir.join("dest");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+
+    // 1. Symlink parent directory escaping dest_dir (non-solid).
+    symlink(&outside, dest.join("escape")).unwrap();
+    let egg_escape = make_store_egg("escape/nested/pwn.txt", b"owned");
+    let mut arch = unegg::archive::EggArchive::open(Cursor::new(egg_escape)).unwrap();
+    let res = unegg::extract::extract_all(&mut arch, &dest, None, false);
+    assert!(matches!(res, Err(unegg::error::EggError::PathTraversal(_))));
+    assert!(!outside.join("nested").exists());
+
+    // 2. Symlink parent directory escaping dest_dir (solid).
+    let egg_solid_escape = make_solid_store_egg("escape/pwn.txt", b"owned", "ok.txt", b"fine");
+    let mut arch_s = unegg::archive::EggArchive::open(Cursor::new(egg_solid_escape)).unwrap();
+    let res_s = unegg::extract::extract_all(&mut arch_s, &dest, None, false);
+    assert!(matches!(
+        res_s,
+        Err(unegg::error::EggError::PathTraversal(_))
+    ));
+    assert!(!outside.join("pwn.txt").exists());
+
+    // 3. Pre-existing symlink at target file path (non-solid & solid).
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, b"original").unwrap();
+    symlink(&victim, dest.join("linkfile.txt")).unwrap();
+
+    let egg_file_link = make_store_egg("linkfile.txt", b"overwritten");
+    let mut arch_fl = unegg::archive::EggArchive::open(Cursor::new(egg_file_link)).unwrap();
+    assert!(unegg::extract::extract_all(&mut arch_fl, &dest, None, false).is_err());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+
+    let egg_solid_file_link = make_solid_store_egg("linkfile.txt", b"overwritten", "b.txt", b"b");
+    let mut arch_sfl = unegg::archive::EggArchive::open(Cursor::new(egg_solid_file_link)).unwrap();
+    assert!(unegg::extract::extract_all(&mut arch_sfl, &dest, None, false).is_err());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+
+    // 4. Pre-existing symlink at target directory path.
+    let outside_dir = outside.join("target_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    symlink(&outside_dir, dest.join("dirlink")).unwrap();
+
+    let mut buf_dir = Vec::new();
+    egg_header(&mut buf_dir, 0x12345688);
+    end_marker(&mut buf_dir);
+    file_header(&mut buf_dir, 0, 0);
+    filename_subheader(&mut buf_dir, b"dirlink/");
+    windows_file_info(&mut buf_dir, 132525744000000000, 0x80);
+    end_marker(&mut buf_dir);
+    end_marker(&mut buf_dir);
+
+    let mut arch_dl = unegg::archive::EggArchive::open(Cursor::new(buf_dir)).unwrap();
+    assert!(unegg::extract::extract_all(&mut arch_dl, &dest, None, false).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_non_directory_trailing_slash_or_dot_rejected() {
+    let tmpdir = std::env::temp_dir().join("unegg_test_nondir_trailing");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    std::fs::create_dir_all(&tmpdir).unwrap();
+
+    for bad_name in ["dir/", "a/."] {
+        let egg = make_store_egg(bad_name, b"data");
+        let mut arch = unegg::archive::EggArchive::open(Cursor::new(egg)).unwrap();
+        let res = unegg::extract::extract_all(&mut arch, &tmpdir, None, false);
+        assert!(
+            matches!(res, Err(unegg::error::EggError::CorruptedFile)),
+            "expected CorruptedFile for non-dir {bad_name:?}, got {res:?}"
+        );
+
+        let solid = make_solid_store_egg(bad_name, b"data", "ok.txt", b"ok");
+        let mut arch_s = unegg::archive::EggArchive::open(Cursor::new(solid)).unwrap();
+        let res_s = unegg::extract::extract_all(&mut arch_s, &tmpdir, None, false);
+        assert!(
+            matches!(res_s, Err(unegg::error::EggError::CorruptedFile)),
+            "expected CorruptedFile for solid non-dir {bad_name:?}, got {res_s:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_parent_id_chain_cannot_cause_quadratic_memory_amplification() {
+    const FN_RELATIVE: u8 = 0x10;
+    const ATTR_DIRECTORY: u8 = 0x80;
+
+    let depth = 2000usize;
+    let seg = "a".repeat(150);
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345689);
+    end_marker(&mut buf);
+
+    for i in 0..depth {
+        let id = (i + 1) as u32;
+        file_header(&mut buf, id, 0);
+
+        write_u32(&mut buf, SIG_FILENAME);
+        if i == 0 {
+            write_u8(&mut buf, 0x00);
+            write_u16(&mut buf, seg.len() as u16);
+        } else {
+            write_u8(&mut buf, FN_RELATIVE);
+            write_u16(&mut buf, (seg.len() + 4) as u16);
+            write_u32(&mut buf, i as u32);
+        }
+        buf.extend_from_slice(seg.as_bytes());
+
+        windows_file_info(&mut buf, 0, ATTR_DIRECTORY);
+        end_marker(&mut buf);
+    }
+
+    end_marker(&mut buf);
+
+    // 2000 entries * 150-byte segments (~366 KiB input) must be bounded so
+    // deep parent_id chains cannot amplify quadratically to ~300 MiB.
+    if let Ok(archive) = unegg::archive::EggArchive::open(Cursor::new(&buf)) {
+        let total_name_bytes: usize = archive.entries.iter().map(|e| e.file_name.len()).sum();
+        assert!(
+            total_name_bytes <= 16 * 1024 * 1024,
+            "quadratic parent_id amplification: {} KiB input produced {} MiB of entry names",
+            buf.len() / 1024,
+            total_name_bytes / (1024 * 1024),
+        );
+    }
 }
