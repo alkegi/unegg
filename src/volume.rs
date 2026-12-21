@@ -143,18 +143,16 @@ impl Read for MultiVolumeReader {
 impl Seek for MultiVolumeReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target = match pos {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::Current(delta) => self.logical_pos as i64 + delta,
-            SeekFrom::End(delta) => self.total_size as i64 + delta,
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(delta) => {
+                self.logical_pos.checked_add_signed(delta).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "seek overflow or before start")
+                })?
+            }
+            SeekFrom::End(delta) => self.total_size.checked_add_signed(delta).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "seek overflow or before start")
+            })?,
         };
-
-        if target < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek before start",
-            ));
-        }
-        let target = target as u64;
         self.logical_pos = target;
 
         let idx = self
@@ -166,8 +164,11 @@ impl Seek for MultiVolumeReader {
         self.current = idx;
         let seg = &mut self.segments[idx];
         let offset_in_seg = target.saturating_sub(seg.logical_start);
-        seg.file
-            .seek(SeekFrom::Start(seg.phys_start + offset_in_seg))?;
+        let phys_target = seg
+            .phys_start
+            .checked_add(offset_in_seg)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek overflow"))?;
+        seg.file.seek(SeekFrom::Start(phys_target))?;
 
         Ok(self.logical_pos)
     }
@@ -226,6 +227,9 @@ fn read_split_info(file: &mut File) -> EggResult<Option<(u32, u32)>> {
         let (_, size) = read_extra_field_raw(file)?;
 
         if sig == SIG_SPLIT_INFO {
+            if size < 8 {
+                return Err(EggError::CorruptedFile);
+            }
             let prev_id = read_u32_raw(file)?;
             let next_id = read_u32_raw(file)?;
             return Ok(Some((prev_id, next_id)));
