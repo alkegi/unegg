@@ -21,7 +21,7 @@ name = "unegg"
 path = "src/main.rs"
 
 [dependencies]
-libazo = "0.1"
+libazo = "0.1.3"
 rpassword = "7"
 flate2 = "1"
 bzip2 = "0.6"
