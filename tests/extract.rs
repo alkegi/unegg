@@ -42,9 +42,10 @@ fn extract_and_verify(egg_path: &str, password: Option<&str>) {
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    let file = std::fs::File::open(egg_path).unwrap();
-    let mut archive = unegg::archive::EggArchive::open(file).unwrap();
-    unegg::extract::extract_all(&mut archive, &tmpdir, password, false).unwrap();
+    let mut archive = unegg::EggArchive::open_path(egg_path).unwrap();
+    archive
+        .extract_all(&tmpdir, &unegg::ExtractOptions::new().password(password))
+        .unwrap();
 
     for (name, ..) in SOURCE.iter().filter(|(n, ..)| *n != "large_10M.txt") {
         verify(&tmpdir, name);
@@ -108,7 +109,9 @@ fn test_real_posix_file_info() {
         assert!(!entry.is_directory());
     }
 
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &unegg::ExtractOptions::default())
+        .unwrap();
     let expected: &[(&str, u64, u32)] = &[
         ("hello.txt", 25, 0x6c7b95e7),
         ("notes.txt", 54, 0x96e10d03),
@@ -137,7 +140,9 @@ fn test_real_azo() {
 
     let file = std::fs::File::open(&egg).unwrap();
     let mut archive = unegg::archive::EggArchive::open(file).unwrap();
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &unegg::ExtractOptions::default())
+        .unwrap();
 
     let data = std::fs::read(tmpdir.join("azo_fix.sys")).unwrap();
     assert_eq!(data.len(), 1602);
@@ -164,7 +169,9 @@ fn test_real_solid() {
     let mut archive = unegg::archive::EggArchive::open(file).unwrap();
     assert!(archive.is_solid, "sample should be a solid archive");
 
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &unegg::ExtractOptions::default())
+        .unwrap();
 
     let expected: &[(&str, u64, u32)] = &[
         ("a", 1, 0xe8b7be43),
@@ -226,7 +233,12 @@ fn extract_oversized_encrypt(egg_path: &str) {
 
     let file = std::fs::File::open(egg_path).unwrap();
     let mut archive = unegg::archive::EggArchive::open(file).unwrap();
-    unegg::extract::extract_all(&mut archive, &tmpdir, Some(PASSWORD), false).unwrap();
+    archive
+        .extract_all(
+            &tmpdir,
+            &unegg::ExtractOptions::new().password(Some(PASSWORD)),
+        )
+        .unwrap();
 
     let data = std::fs::read(tmpdir.join("fix.txt")).unwrap();
     assert_eq!(data.len(), 44);
@@ -267,7 +279,9 @@ fn test_real_split() {
     assert!(mvr.volume_count() > 1);
 
     let mut archive = unegg::archive::EggArchive::open(mvr).unwrap();
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &unegg::ExtractOptions::default())
+        .unwrap();
 
     verify(&tmpdir, "large_10M.txt");
 

@@ -2,7 +2,55 @@
 
 use std::io::{Cursor, Write};
 
-use unegg::crypto::ZipCrypto;
+use unegg::{EggArchive, EggError, ExtractOptions, OverwritePolicy};
+
+struct TestZipCrypto {
+    keys: [u32; 3],
+}
+
+impl TestZipCrypto {
+    fn new(password: &[u8]) -> Self {
+        let mut zc = Self {
+            keys: [0x1234_5678, 0x2345_6789, 0x3456_7890],
+        };
+        for &b in password {
+            zc.update_keys(b);
+        }
+        zc
+    }
+
+    fn crc32_byte(crc: u32, b: u8) -> u32 {
+        let mut c = crc ^ (b as u32);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+        }
+        c
+    }
+
+    fn update_keys(&mut self, c: u8) {
+        self.keys[0] = Self::crc32_byte(self.keys[0], c);
+        self.keys[1] = self.keys[1].wrapping_add(self.keys[0] & 0xFF);
+        self.keys[1] = self.keys[1].wrapping_mul(134_775_813).wrapping_add(1);
+        self.keys[2] = Self::crc32_byte(self.keys[2], (self.keys[1] >> 24) as u8);
+    }
+
+    fn decrypt_byte(&self) -> u8 {
+        let temp = self.keys[2] | 2;
+        ((temp.wrapping_mul(temp ^ 1)) >> 8) as u8
+    }
+
+    fn encrypt(&mut self, data: &mut [u8]) {
+        for b in data.iter_mut() {
+            let plain = *b;
+            *b = plain ^ self.decrypt_byte();
+            self.update_keys(plain);
+        }
+    }
+}
 
 fn write_u8(buf: &mut Vec<u8>, v: u8) {
     buf.push(v);
@@ -183,7 +231,7 @@ fn make_multiblock_egg() -> Vec<u8> {
     buf
 }
 
-fn zipcrypto_encrypt(zc: &mut ZipCrypto, data: &[u8]) -> Vec<u8> {
+fn zipcrypto_encrypt(zc: &mut TestZipCrypto, data: &[u8]) -> Vec<u8> {
     let mut out = data.to_vec();
     zc.encrypt(&mut out);
     out
@@ -191,7 +239,7 @@ fn zipcrypto_encrypt(zc: &mut ZipCrypto, data: &[u8]) -> Vec<u8> {
 
 fn make_zipcrypto_store_egg(filename: &str, content: &[u8], password: &str) -> Vec<u8> {
     let crc = compute_crc32(content);
-    let mut zc = ZipCrypto::new(password.as_bytes());
+    let mut zc = TestZipCrypto::new(password.as_bytes());
 
     // Build verify header: 11 filler bytes + CRC check byte
     let mut verify_plain = [0u8; 12];
@@ -337,19 +385,7 @@ fn test_store_roundtrip() {
         unegg::archive::CompressionMethod::Store
     );
 
-    let mut output = Vec::new();
-    let entry = archive.entries[0].clone();
-    let block = &entry.blocks[0];
-    archive.reader.set_position(block.data_pos);
-    let mut bounded = std::io::Read::take(&mut archive.reader, block.compressed_size as u64);
-    let crc = unegg::decompress::store::extract_store(
-        &mut bounded,
-        &mut output,
-        block.compressed_size as u64,
-        None,
-    )
-    .unwrap();
-    assert_eq!(crc, block.crc32);
+    let output = archive.read_entry(0, None).unwrap();
     assert_eq!(&output, content);
 }
 
@@ -359,22 +395,10 @@ fn test_deflate_roundtrip() {
     let egg_data = make_deflate_egg("deflate.txt", content);
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
     assert_eq!(archive.entries.len(), 1);
 
-    let mut output = Vec::new();
-    let entry = archive.entries[0].clone();
-    let block = &entry.blocks[0];
-    archive.reader.set_position(block.data_pos);
-    let mut bounded = std::io::Read::take(&mut archive.reader, block.compressed_size as u64);
-    let crc = unegg::decompress::deflate::extract_deflate(
-        &mut bounded,
-        &mut output,
-        block.compressed_size as u64,
-        None,
-    )
-    .unwrap();
-    assert_eq!(crc, block.crc32);
+    let output = archive.read_entry(0, None).unwrap();
     assert_eq!(&output, &content[..]);
 }
 
@@ -384,22 +408,10 @@ fn test_bzip2_roundtrip() {
     let egg_data = make_bzip2_egg("bzip2.txt", content);
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
     assert_eq!(archive.entries.len(), 1);
 
-    let mut output = Vec::new();
-    let entry = archive.entries[0].clone();
-    let block = &entry.blocks[0];
-    archive.reader.set_position(block.data_pos);
-    let mut bounded = std::io::Read::take(&mut archive.reader, block.compressed_size as u64);
-    let crc = unegg::decompress::bzip2::extract_bzip2(
-        &mut bounded,
-        &mut output,
-        block.compressed_size as u64,
-        None,
-    )
-    .unwrap();
-    assert_eq!(crc, block.crc32);
+    let output = archive.read_entry(0, None).unwrap();
     assert_eq!(&output, &content[..]);
 }
 
@@ -445,7 +457,9 @@ fn test_extract_multiblock_via_api() {
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &ExtractOptions::default())
+        .unwrap();
 
     let content = std::fs::read_to_string(tmpdir.join("multiblock.txt")).unwrap();
     assert_eq!(content, "Hello, world!");
@@ -459,7 +473,7 @@ fn test_zipcrypto_store_roundtrip() {
     let egg_data = make_zipcrypto_store_egg("secret.txt", content, password);
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
 
     assert_eq!(archive.entries.len(), 1);
     assert!(archive.entries[0].encrypt_info.is_some());
@@ -468,7 +482,9 @@ fn test_zipcrypto_store_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    unegg::extract::extract_all(&mut archive, &tmpdir, Some(password), false).unwrap();
+    archive
+        .extract_all(&tmpdir, &ExtractOptions::new().password(Some(password)))
+        .unwrap();
 
     let extracted = std::fs::read(tmpdir.join("secret.txt")).unwrap();
     assert_eq!(&extracted, content);
@@ -481,13 +497,13 @@ fn test_zipcrypto_wrong_password() {
     let egg_data = make_zipcrypto_store_egg("secret.txt", content, "correctpass");
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
 
     let tmpdir = std::env::temp_dir().join("unegg_test_wrongpwd");
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    let result = unegg::extract::extract_all(&mut archive, &tmpdir, Some("wrongpass"), false);
+    let result = archive.extract_all(&tmpdir, &ExtractOptions::new().password(Some("wrongpass")));
     assert!(result.is_err());
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
@@ -498,13 +514,13 @@ fn test_zipcrypto_no_password() {
     let egg_data = make_zipcrypto_store_egg("secret.txt", content, "testpass");
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
 
     let tmpdir = std::env::temp_dir().join("unegg_test_nopwd");
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    let result = unegg::extract::extract_all(&mut archive, &tmpdir, None, false);
+    let result = archive.extract_all(&tmpdir, &ExtractOptions::default());
     assert!(result.is_err());
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
@@ -516,7 +532,7 @@ fn test_solid_store() {
     let egg_data = make_solid_store_egg("one.txt", content1, "two.txt", content2);
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
 
     assert!(archive.is_solid);
     assert_eq!(archive.entries.len(), 2);
@@ -525,7 +541,9 @@ fn test_solid_store() {
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &ExtractOptions::default())
+        .unwrap();
 
     assert_eq!(std::fs::read(tmpdir.join("one.txt")).unwrap(), content1);
     assert_eq!(std::fs::read(tmpdir.join("two.txt")).unwrap(), content2);
@@ -539,7 +557,7 @@ fn test_solid_deflate() {
     let egg_data = make_solid_deflate_egg("alpha.txt", content1, "beta.txt", content2);
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
 
     assert!(archive.is_solid);
     assert_eq!(archive.entries.len(), 2);
@@ -548,7 +566,9 @@ fn test_solid_deflate() {
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &ExtractOptions::default())
+        .unwrap();
 
     assert_eq!(std::fs::read(tmpdir.join("alpha.txt")).unwrap(), content1);
     assert_eq!(std::fs::read(tmpdir.join("beta.txt")).unwrap(), content2);
@@ -562,14 +582,17 @@ fn test_solid_extract_filter() {
     let egg_data = make_solid_store_egg("keep.txt", content1, "skip.txt", content2);
 
     let cursor = Cursor::new(egg_data);
-    let mut archive = unegg::archive::EggArchive::open(cursor).unwrap();
+    let mut archive = EggArchive::open(cursor).unwrap();
 
     let tmpdir = std::env::temp_dir().join("unegg_test_solid_filter");
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
     let files = vec!["keep.txt".to_string()];
-    unegg::extract::extract_files(&mut archive, &tmpdir, None, false, &files).unwrap();
+    let count = archive
+        .extract_files(&tmpdir, &files, &ExtractOptions::default())
+        .unwrap();
+    assert_eq!(count, 1);
 
     assert_eq!(std::fs::read(tmpdir.join("keep.txt")).unwrap(), content1);
     assert!(!tmpdir.join("skip.txt").exists());
@@ -636,10 +659,21 @@ fn test_multivolume_store() {
     // Extract
     let out_dir = tmpdir.join("output");
     std::fs::create_dir_all(&out_dir).unwrap();
-    unegg::extract::extract_all(&mut archive, &out_dir, None, false).unwrap();
+    archive
+        .extract_all(&out_dir, &ExtractOptions::default())
+        .unwrap();
 
     assert_eq!(std::fs::read(out_dir.join("file1.txt")).unwrap(), content1);
     assert_eq!(std::fs::read(out_dir.join("file2.txt")).unwrap(), content2);
+
+    // Opening via EggArchive::open_path auto-discovers split volumes.
+    let mut auto = EggArchive::open_path(&vol1_path).unwrap();
+    assert_eq!(auto.volume_count(), 2);
+    assert_eq!(auto.read_entry(1, None).unwrap(), content2);
+
+    // Opening continuation volume directly returns NotFirstVolume.
+    let err = EggArchive::open_path(&vol2_path).err().unwrap();
+    assert!(matches!(err, EggError::NotFirstVolume));
 
     // Seek overflow and before-start checks on MultiVolumeReader.
     use std::io::{Seek, SeekFrom};
@@ -665,10 +699,10 @@ fn test_solid_empty_blocks_pipe_mode_rejected() {
     end_marker(&mut buf);
     end_marker(&mut buf);
 
-    let mut archive = unegg::archive::EggArchive::open(Cursor::new(buf)).unwrap();
-    let tmpdir = std::env::temp_dir().join("unegg_test_solid_empty_pipe");
-    let res = unegg::extract::extract_all(&mut archive, &tmpdir, None, true);
-    assert!(matches!(res, Err(unegg::error::EggError::CorruptedFile)));
+    let mut archive = EggArchive::open(Cursor::new(buf)).unwrap();
+    let mut out = Vec::new();
+    let res = unegg::extract::pipe_entries(&mut archive, None, None, &mut out);
+    assert!(matches!(res, Err(EggError::CorruptedFile)));
 }
 
 #[test]
@@ -767,7 +801,9 @@ fn test_negative_posix_mtime() {
     let tmpdir = std::env::temp_dir().join("unegg_test_neg_mtime");
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
-    unegg::extract::extract_all(&mut archive, &tmpdir, None, false).unwrap();
+    archive
+        .extract_all(&tmpdir, &ExtractOptions::default())
+        .unwrap();
     assert_eq!(std::fs::read(tmpdir.join("old.txt")).unwrap(), content);
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
@@ -786,13 +822,13 @@ fn test_limit_writer_underflow_rejected_on_extract() {
     block_header(&mut buf, 0, 100, content, compute_crc32(content));
     end_marker(&mut buf);
 
-    let mut archive = unegg::archive::EggArchive::open(Cursor::new(buf)).unwrap();
+    let mut archive = EggArchive::open(Cursor::new(buf)).unwrap();
     let tmpdir = std::env::temp_dir().join("unegg_test_underflow");
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    let res = unegg::extract::extract_all(&mut archive, &tmpdir, None, false);
-    assert!(matches!(res, Err(unegg::error::EggError::CorruptedFile)));
+    let res = archive.extract_all(&tmpdir, &ExtractOptions::default());
+    assert!(matches!(res, Err(EggError::CorruptedFile)));
     assert!(!tmpdir.join("short.txt").exists());
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
@@ -829,12 +865,9 @@ fn test_truncated_deflate_and_bzip2_blocks_rejected() {
     let _ = std::fs::remove_dir_all(&tmpdir);
     std::fs::create_dir_all(&tmpdir).unwrap();
 
-    let mut arch_d = unegg::archive::EggArchive::open(Cursor::new(buf_d)).unwrap();
-    let res_d = unegg::extract::extract_all(&mut arch_d, &tmpdir, None, false);
-    assert!(matches!(
-        res_d,
-        Err(unegg::error::EggError::InflateFailed(_))
-    ));
+    let mut arch_d = EggArchive::open(Cursor::new(buf_d)).unwrap();
+    let res_d = arch_d.extract_all(&tmpdir, &ExtractOptions::default());
+    assert!(matches!(res_d, Err(EggError::InflateFailed(_))));
 
     let mut b_enc = BzEncoder::new(Vec::new(), bzip2::Compression::default());
     b_enc.write_all(payload).unwrap();
@@ -856,9 +889,9 @@ fn test_truncated_deflate_and_bzip2_blocks_rejected() {
     );
     end_marker(&mut buf_b);
 
-    let mut arch_b = unegg::archive::EggArchive::open(Cursor::new(buf_b)).unwrap();
-    let res_b = unegg::extract::extract_all(&mut arch_b, &tmpdir, None, false);
-    assert!(matches!(res_b, Err(unegg::error::EggError::Bzip2Failed(_))));
+    let mut arch_b = EggArchive::open(Cursor::new(buf_b)).unwrap();
+    let res_b = arch_b.extract_all(&tmpdir, &ExtractOptions::default());
+    assert!(matches!(res_b, Err(EggError::Bzip2Failed(_))));
 
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
@@ -878,19 +911,16 @@ fn test_symlink_parent_and_target_refused() {
     // 1. Symlink parent directory escaping dest_dir (non-solid).
     symlink(&outside, dest.join("escape")).unwrap();
     let egg_escape = make_store_egg("escape/nested/pwn.txt", b"owned");
-    let mut arch = unegg::archive::EggArchive::open(Cursor::new(egg_escape)).unwrap();
-    let res = unegg::extract::extract_all(&mut arch, &dest, None, false);
-    assert!(matches!(res, Err(unegg::error::EggError::PathTraversal(_))));
+    let mut arch = EggArchive::open(Cursor::new(egg_escape)).unwrap();
+    let res = arch.extract_all(&dest, &ExtractOptions::default());
+    assert!(matches!(res, Err(EggError::PathTraversal(_))));
     assert!(!outside.join("nested").exists());
 
     // 2. Symlink parent directory escaping dest_dir (solid).
     let egg_solid_escape = make_solid_store_egg("escape/pwn.txt", b"owned", "ok.txt", b"fine");
-    let mut arch_s = unegg::archive::EggArchive::open(Cursor::new(egg_solid_escape)).unwrap();
-    let res_s = unegg::extract::extract_all(&mut arch_s, &dest, None, false);
-    assert!(matches!(
-        res_s,
-        Err(unegg::error::EggError::PathTraversal(_))
-    ));
+    let mut arch_s = EggArchive::open(Cursor::new(egg_solid_escape)).unwrap();
+    let res_s = arch_s.extract_all(&dest, &ExtractOptions::default());
+    assert!(matches!(res_s, Err(EggError::PathTraversal(_))));
     assert!(!outside.join("pwn.txt").exists());
 
     // 3. Pre-existing symlink at target file path (non-solid & solid).
@@ -899,13 +929,21 @@ fn test_symlink_parent_and_target_refused() {
     symlink(&victim, dest.join("linkfile.txt")).unwrap();
 
     let egg_file_link = make_store_egg("linkfile.txt", b"overwritten");
-    let mut arch_fl = unegg::archive::EggArchive::open(Cursor::new(egg_file_link)).unwrap();
-    assert!(unegg::extract::extract_all(&mut arch_fl, &dest, None, false).is_err());
+    let mut arch_fl = EggArchive::open(Cursor::new(egg_file_link)).unwrap();
+    assert!(
+        arch_fl
+            .extract_all(&dest, &ExtractOptions::default())
+            .is_err()
+    );
     assert_eq!(std::fs::read(&victim).unwrap(), b"original");
 
     let egg_solid_file_link = make_solid_store_egg("linkfile.txt", b"overwritten", "b.txt", b"b");
-    let mut arch_sfl = unegg::archive::EggArchive::open(Cursor::new(egg_solid_file_link)).unwrap();
-    assert!(unegg::extract::extract_all(&mut arch_sfl, &dest, None, false).is_err());
+    let mut arch_sfl = EggArchive::open(Cursor::new(egg_solid_file_link)).unwrap();
+    assert!(
+        arch_sfl
+            .extract_all(&dest, &ExtractOptions::default())
+            .is_err()
+    );
     assert_eq!(std::fs::read(&victim).unwrap(), b"original");
 
     // 4. Pre-existing symlink at target directory path.
@@ -922,8 +960,12 @@ fn test_symlink_parent_and_target_refused() {
     end_marker(&mut buf_dir);
     end_marker(&mut buf_dir);
 
-    let mut arch_dl = unegg::archive::EggArchive::open(Cursor::new(buf_dir)).unwrap();
-    assert!(unegg::extract::extract_all(&mut arch_dl, &dest, None, false).is_err());
+    let mut arch_dl = EggArchive::open(Cursor::new(buf_dir)).unwrap();
+    assert!(
+        arch_dl
+            .extract_all(&dest, &ExtractOptions::default())
+            .is_err()
+    );
 
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
@@ -936,18 +978,18 @@ fn test_non_directory_trailing_slash_or_dot_rejected() {
 
     for bad_name in ["dir/", "a/."] {
         let egg = make_store_egg(bad_name, b"data");
-        let mut arch = unegg::archive::EggArchive::open(Cursor::new(egg)).unwrap();
-        let res = unegg::extract::extract_all(&mut arch, &tmpdir, None, false);
+        let mut arch = EggArchive::open(Cursor::new(egg)).unwrap();
+        let res = arch.extract_all(&tmpdir, &ExtractOptions::default());
         assert!(
-            matches!(res, Err(unegg::error::EggError::CorruptedFile)),
+            matches!(res, Err(EggError::CorruptedFile)),
             "expected CorruptedFile for non-dir {bad_name:?}, got {res:?}"
         );
 
         let solid = make_solid_store_egg(bad_name, b"data", "ok.txt", b"ok");
-        let mut arch_s = unegg::archive::EggArchive::open(Cursor::new(solid)).unwrap();
-        let res_s = unegg::extract::extract_all(&mut arch_s, &tmpdir, None, false);
+        let mut arch_s = EggArchive::open(Cursor::new(solid)).unwrap();
+        let res_s = arch_s.extract_all(&tmpdir, &ExtractOptions::default());
         assert!(
-            matches!(res_s, Err(unegg::error::EggError::CorruptedFile)),
+            matches!(res_s, Err(EggError::CorruptedFile)),
             "expected CorruptedFile for solid non-dir {bad_name:?}, got {res_s:?}"
         );
     }
@@ -998,4 +1040,132 @@ fn test_parent_id_chain_cannot_cause_quadratic_memory_amplification() {
             total_name_bytes / (1024 * 1024),
         );
     }
+}
+
+#[test]
+fn test_solid_streaming_api_and_guards() {
+    let content1 = b"Solid entry one";
+    let content2 = b"Solid entry two";
+    let egg = make_solid_store_egg("one.txt", content1, "two.txt", content2);
+    let mut archive = EggArchive::from_bytes(egg).unwrap();
+
+    // extract_entry_to_dir refuses solid archives with SolidArchive.
+    let tmpdir = std::env::temp_dir().join("unegg_test_solid_api_guards");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    let err =
+        unegg::extract::extract_entry_to_dir(&mut archive, 0, &tmpdir, &ExtractOptions::default())
+            .unwrap_err();
+    assert!(matches!(err, EggError::SolidArchive));
+
+    // read_entry works on both entries of a solid archive.
+    assert_eq!(archive.read_entry(0, None).unwrap(), content1);
+    assert_eq!(archive.read_entry(1, None).unwrap(), content2);
+
+    // test_all succeeds without touching disk.
+    archive.test_all(None).unwrap();
+
+    // extract_files with a missing file fails BEFORE writing any matched files.
+    let res = archive.extract_files(
+        &tmpdir,
+        &["one.txt".to_string(), "missing.txt".to_string()],
+        &ExtractOptions::default(),
+    );
+    assert!(matches!(res, Err(EggError::FileNotFound(ref n)) if n == "missing.txt"));
+    assert!(!tmpdir.join("one.txt").exists());
+
+    // OverwritePolicy::Skip and Error work on solid extraction too.
+    archive
+        .extract_all(&tmpdir, &ExtractOptions::default())
+        .unwrap();
+    std::fs::write(tmpdir.join("one.txt"), b"kept").unwrap();
+    archive
+        .extract_all(
+            &tmpdir,
+            &ExtractOptions::new().overwrite(OverwritePolicy::Skip),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(tmpdir.join("one.txt")).unwrap(), b"kept");
+
+    let err = archive
+        .extract_all(
+            &tmpdir,
+            &ExtractOptions::new().overwrite(OverwritePolicy::Error),
+        )
+        .unwrap_err();
+    assert!(matches!(err, EggError::AlreadyExists(_)));
+
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+#[test]
+fn test_solid_mixed_methods_and_crc_mismatch_typed_error() {
+    // 1. Mixed compression methods in one solid group must be rejected.
+    let mut mixed = Vec::new();
+    egg_header(&mut mixed, 0x12345690);
+    solid_info(&mut mixed);
+    end_marker(&mut mixed);
+    file_header(&mut mixed, 0, 4);
+    filename_subheader(&mut mixed, b"a.txt");
+    end_marker(&mut mixed);
+    block_header(&mut mixed, 0, 4, b"abcd", compute_crc32(b"abcd"));
+    file_header(&mut mixed, 1, 4);
+    filename_subheader(&mut mixed, b"b.txt");
+    end_marker(&mut mixed);
+    block_header(&mut mixed, 1, 4, b"efgh", compute_crc32(b"efgh"));
+    end_marker(&mut mixed);
+
+    let mut arch_m = EggArchive::from_bytes(mixed).unwrap();
+    assert!(matches!(
+        arch_m.test_all(None),
+        Err(EggError::CorruptedFile)
+    ));
+
+    // 2. Solid block CRC mismatch surfaces InvalidFileCrc, not Io.
+    let mut bad_crc = Vec::new();
+    egg_header(&mut bad_crc, 0x12345691);
+    solid_info(&mut bad_crc);
+    end_marker(&mut bad_crc);
+    file_header(&mut bad_crc, 0, 4);
+    filename_subheader(&mut bad_crc, b"a.txt");
+    end_marker(&mut bad_crc);
+    block_header(&mut bad_crc, 0, 4, b"abcd", 0xDEAD_BEEF);
+    end_marker(&mut bad_crc);
+
+    let mut arch_c = EggArchive::from_bytes(bad_crc).unwrap();
+    assert!(matches!(
+        arch_c.test_all(None),
+        Err(EggError::InvalidFileCrc {
+            expected: 0xDEAD_BEEF,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn test_nonsolid_block_size_sum_mismatch_rejected() {
+    // Entry declares uncompressed_size = 10 but its single block only produces 4 bytes.
+    let mut buf = Vec::new();
+    egg_header(&mut buf, 0x12345692);
+    end_marker(&mut buf);
+    file_header(&mut buf, 0, 10);
+    filename_subheader(&mut buf, b"mismatch.txt");
+    end_marker(&mut buf);
+    block_header(&mut buf, 0, 4, b"abcd", compute_crc32(b"abcd"));
+    end_marker(&mut buf);
+
+    let mut arch = EggArchive::from_bytes(buf).unwrap();
+    assert!(matches!(
+        arch.read_entry(0, None),
+        Err(EggError::CorruptedFile)
+    ));
+}
+
+#[test]
+fn test_error_source_exposes_io_error() {
+    use std::error::Error;
+    let err = EggArchive::open_path("/nonexistent/path/to/archive.egg")
+        .err()
+        .unwrap();
+    assert!(matches!(err, EggError::CantOpenFile(_)));
+    assert!(err.source().is_some());
 }

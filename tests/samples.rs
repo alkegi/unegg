@@ -156,19 +156,11 @@ fn samples_extract_and_verify() {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        if *is_split {
-            let mvr = unegg::volume::MultiVolumeReader::try_open(&path)
-                .unwrap()
-                .expect("split archive should be detected");
-            let mut archive = unegg::archive::EggArchive::open(mvr).unwrap();
-            unegg::extract::extract_all(&mut archive, &tmp, *pwd, false)
-                .unwrap_or_else(|e| panic!("{arc}: extract failed: {e}"));
-        } else {
-            let file = std::fs::File::open(&path).unwrap();
-            let mut archive = unegg::archive::EggArchive::open(file).unwrap();
-            unegg::extract::extract_all(&mut archive, &tmp, *pwd, false)
-                .unwrap_or_else(|e| panic!("{arc}: extract failed: {e}"));
-        }
+        let mut archive = unegg::EggArchive::open_path(&path).unwrap();
+        assert_eq!(archive.volume_count() > 1, *is_split);
+        archive
+            .extract_all(&tmp, &unegg::ExtractOptions::new().password(*pwd))
+            .unwrap_or_else(|e| panic!("{arc}: extract failed: {e}"));
 
         for (name, len, crc) in *expected {
             let got =

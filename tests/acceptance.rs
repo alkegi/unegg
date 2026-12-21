@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use unegg::archive::EggArchive;
-use unegg::error::EggError;
-use unegg::extract;
+use unegg::{EggArchive, EggError, ExtractOptions, extract};
 
 const BIN: &str = env!("CARGO_BIN_EXE_unegg");
 
@@ -130,6 +128,11 @@ fn cli_list_fixtures_succeeds() {
             .output()
             .expect("run unegg -l");
         assert_eq!(out.status.code(), Some(0), "{arc}: -l failed");
+        assert!(
+            out.stderr.is_empty(),
+            "{arc}: -lq should suppress stderr banners, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout.contains(expected_entry),
@@ -189,6 +192,33 @@ fn cli_pipe_mode_outputs_exact_bytes() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout.len(), 131);
     assert_eq!(crc32fast::hash(&out.stdout), 0x1b239eb9);
+
+    // Closing stdout early during LZMA and AZO piping must exit 0 (BrokenPipe).
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        for (arc, file) in [("max.egg", "large.txt"), ("azo_pe.egg", "hello.sys")] {
+            let mut child = Command::new(BIN)
+                .arg("-p")
+                .arg(fixture(arc))
+                .arg(file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn unegg -p");
+            let mut stdout = child.stdout.take().unwrap();
+            let mut byte = [0u8; 1];
+            stdout.read_exact(&mut byte).unwrap();
+            drop(stdout);
+            let status = child.wait().unwrap();
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "{arc}: early pipe close should exit 0"
+            );
+        }
+    }
 }
 
 #[test]
@@ -323,6 +353,69 @@ fn cli_exit_codes_for_errors_and_usage() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
+    // Encrypted archive on stdin without --password -> fail fast with exit 1 (never hangs on /dev/tty).
+    let enc_bytes = fs::read(fixture("aes256.egg")).unwrap();
+    let mut child = Command::new(BIN)
+        .args(["-q", "-d"])
+        .arg(scratch.path().join("enc_stdin"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&enc_bytes).unwrap();
+    let enc_res = child.wait_with_output().unwrap();
+    assert_eq!(enc_res.status.code(), Some(1));
+
+    // --test verifies archives without writing files; -n skips existing files.
+    let out = Command::new(BIN)
+        .args(["-q", "-t", "-P", "test1234"])
+        .arg(fixture("aes256.egg"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+
+    let nc_dir = scratch.path().join("no_clobber");
+    fs::create_dir_all(&nc_dir).unwrap();
+    fs::write(nc_dir.join("hello.txt"), b"keep_me").unwrap();
+    let out = Command::new(BIN)
+        .args(["-q", "-n", "-d"])
+        .arg(&nc_dir)
+        .arg(fixture("store.egg"))
+        .arg("hello.txt")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(fs::read(nc_dir.join("hello.txt")).unwrap(), b"keep_me");
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_arc = scratch
+            .path()
+            .join(OsString::from_vec(b"arch_\xff.egg".to_vec()));
+        let non_utf8_out = scratch
+            .path()
+            .join(OsString::from_vec(b"out_\xfe".to_vec()));
+        fs::copy(fixture("store.egg"), &non_utf8_arc).unwrap();
+        let out = Command::new(BIN)
+            .arg("-q")
+            .arg("-d")
+            .arg(&non_utf8_out)
+            .arg(&non_utf8_arc)
+            .arg("hello.txt")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(fs::read(non_utf8_out.join("hello.txt")).unwrap().len(), 131);
+    }
+
     // Unmatched FILE operand -> exit 1.
     let unmatched_out = scratch.path().join("unmatched_out");
     let out = Command::new(BIN)
@@ -351,7 +444,8 @@ fn solid_pipe_mode_rejects_missing_block_nonzero_entries() {
     );
 
     let mut archive = EggArchive::open(Cursor::new(&bytes)).unwrap();
-    let res = extract::extract_all(&mut archive, scratch.path(), None, true);
+    let mut out_buf = Vec::new();
+    let res = extract::pipe_entries(&mut archive, None, None, &mut out_buf);
     assert!(
         matches!(res, Err(EggError::CorruptedFile)),
         "expected CorruptedFile, got {res:?}"
@@ -394,7 +488,7 @@ fn path_traversal_and_symlink_safety_enforced() {
             0x4444_0002,
         );
         let mut archive = EggArchive::open(Cursor::new(&egg)).unwrap();
-        let res = extract::extract_all(&mut archive, &dest, None, false);
+        let res = archive.extract_all(&dest, &ExtractOptions::default());
         assert!(
             matches!(res, Err(EggError::PathTraversal(_))),
             "{bad_name} (solid={solid}): expected PathTraversal, got {res:?}"
@@ -414,21 +508,22 @@ fn path_traversal_and_symlink_safety_enforced() {
     assert!(!scratch.path().join("escape.txt").exists());
     assert!(!scratch.path().join("solid_escape.txt").exists());
 
-    // Leading '/' is stripped during archive normalization so it remains inside `dest`.
+    // Absolute paths with leading '/' are rejected with PathTraversal.
     let leading_slash = make_egg(
         &[EggEntrySpec {
-            name: "/abs/safe.txt",
+            name: "/abs/evil.txt",
             attr: 0,
             uncomp_size: 4,
-            blocks: &[(b"safe", 4)],
+            blocks: &[(b"evil", 4)],
         }],
         false,
         0x4444_0005,
     );
     let mut archive = EggArchive::open(Cursor::new(&leading_slash)).unwrap();
-    assert_eq!(archive.entries[0].file_name, "abs/safe.txt");
-    extract::extract_all(&mut archive, &dest, None, false).unwrap();
-    assert_eq!(fs::read(dest.join("abs/safe.txt")).unwrap(), b"safe");
+    assert_eq!(archive.entries[0].file_name, "/abs/evil.txt");
+    let res = archive.extract_all(&dest, &ExtractOptions::default());
+    assert!(matches!(res, Err(EggError::PathTraversal(_))));
+    assert!(!dest.join("abs/evil.txt").exists());
 
     #[cfg(unix)]
     {
