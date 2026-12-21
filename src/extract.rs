@@ -52,27 +52,212 @@ fn verify_hmac<R: Read + Seek>(
     Ok(())
 }
 
-/// Join an archive entry name onto `dest` safely, rejecting any attempt to
-/// escape the destination directory (`..`, absolute paths, Windows drive/UNC
-/// prefixes). The path is rebuilt from `Normal` components only, so the result
-/// is always contained within `dest`.
-fn safe_join(dest: &Path, name: &str) -> EggResult<PathBuf> {
-    let mut out = dest.to_path_buf();
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "s390x",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "s390x",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+/// Build a safe relative path from `Normal` components only, rejecting `..`,
+/// absolute roots, Windows prefixes, and empty names.
+fn safe_rel_path(name: &str) -> EggResult<PathBuf> {
+    let mut rel = PathBuf::new();
     for comp in Path::new(name).components() {
         match comp {
-            Component::Normal(c) => out.push(c),
+            Component::Normal(c) => rel.push(c),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(EggError::PathTraversal(name.to_string()));
             }
         }
     }
-    // An entry with no usable name would resolve to the destination directory
-    // itself, and writing there would clobber it.
-    if out == dest {
+    if rel.as_os_str().is_empty() {
         return Err(EggError::CorruptedFile);
     }
-    Ok(out)
+    Ok(rel)
+}
+
+/// Join an archive entry name onto `dest` safely, rejecting any attempt to
+/// escape the destination directory (`..`, absolute paths, Windows drive/UNC
+/// prefixes). The path is rebuilt from `Normal` components only, so the result
+/// is always contained within `dest`.
+#[cfg(test)]
+fn safe_join(dest: &Path, name: &str) -> EggResult<PathBuf> {
+    Ok(dest.join(safe_rel_path(name)?))
+}
+
+fn prepare_dest_dir(dest_dir: &Path) -> EggResult<PathBuf> {
+    fs::create_dir_all(dest_dir).map_err(EggError::CantOpenDestFile)?;
+    fs::canonicalize(dest_dir).map_err(EggError::CantOpenDestFile)
+}
+
+/// Create parent directories for `rel` inside `canonical_dest`, checking each
+/// existing component so a pre-existing symlink pointing outside
+/// `canonical_dest` is caught before creating subdirectories through it.
+/// Returns the verified target path inside the canonicalized parent directory.
+fn ensure_safe_parent(canonical_dest: &Path, rel: &Path, name: &str) -> EggResult<PathBuf> {
+    let file_name = rel.file_name().ok_or(EggError::CorruptedFile)?;
+    let mut cur = canonical_dest.to_path_buf();
+
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            let Component::Normal(c) = comp else {
+                return Err(EggError::PathTraversal(name.to_string()));
+            };
+            cur.push(c);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let canon = fs::canonicalize(&cur).map_err(EggError::CantOpenDestFile)?;
+                        if !canon.starts_with(canonical_dest) {
+                            return Err(EggError::PathTraversal(name.to_string()));
+                        }
+                        cur = canon;
+                    } else if !meta.is_dir() {
+                        return Err(EggError::CantOpenDestFile(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "parent path exists and is not a directory",
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Err(err) = fs::create_dir(&cur)
+                        && err.kind() != io::ErrorKind::AlreadyExists
+                    {
+                        return Err(EggError::CantOpenDestFile(err));
+                    }
+                }
+                Err(e) => return Err(EggError::CantOpenDestFile(e)),
+            }
+        }
+    }
+
+    let canonical_parent = fs::canonicalize(&cur).map_err(EggError::CantOpenDestFile)?;
+    if !canonical_parent.starts_with(canonical_dest) {
+        return Err(EggError::PathTraversal(name.to_string()));
+    }
+    Ok(canonical_parent.join(file_name))
+}
+
+fn safe_create_dir(canonical_dest: &Path, name: &str) -> EggResult<()> {
+    let rel = safe_rel_path(name)?;
+    let safe_target = ensure_safe_parent(canonical_dest, &rel, name)?;
+    match fs::symlink_metadata(&safe_target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(EggError::CantOpenDestFile(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "refusing to follow symlink at target directory",
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(EggError::CantOpenDestFile(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "target exists and is not a directory",
+                )));
+            }
+            let canon = fs::canonicalize(&safe_target).map_err(EggError::CantOpenDestFile)?;
+            if !canon.starts_with(canonical_dest) {
+                return Err(EggError::PathTraversal(name.to_string()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&safe_target).map_err(EggError::CantOpenDestFile)
+        }
+        Err(e) => Err(EggError::CantOpenDestFile(e)),
+    }
+}
+
+fn safe_create_file(canonical_dest: &Path, name: &str) -> EggResult<(PathBuf, fs::File)> {
+    let rel = safe_rel_path(name)?;
+    let safe_target = ensure_safe_parent(canonical_dest, &rel, name)?;
+    match fs::symlink_metadata(&safe_target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(EggError::CantOpenDestFile(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite symlink",
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(EggError::CantOpenDestFile(e)),
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+    let file = opts
+        .open(&safe_target)
+        .map_err(EggError::CantOpenDestFile)?;
+    Ok((safe_target, file))
 }
 
 /// The 10-byte AE-2 authentication footer follows salt + 2-byte verifier in the
@@ -164,6 +349,14 @@ pub fn verify_password(entries: &[EggFileEntry], password: &str) -> EggResult<bo
     Ok(true)
 }
 
+fn validate_entry_rel_path(entry: &EggFileEntry) -> EggResult<PathBuf> {
+    if !entry.is_directory() && (entry.file_name.ends_with('/') || entry.file_name.ends_with("/."))
+    {
+        return Err(EggError::CorruptedFile);
+    }
+    safe_rel_path(&entry.file_name)
+}
+
 pub fn extract_entry<R: Read + Seek>(
     archive: &mut EggArchive<R>,
     entry: &EggFileEntry,
@@ -171,11 +364,12 @@ pub fn extract_entry<R: Read + Seek>(
     password: Option<&str>,
     pipe_mode: bool,
 ) -> EggResult<()> {
-    let target = safe_join(dest_dir, &entry.file_name)?;
+    let _ = validate_entry_rel_path(entry)?;
 
     if entry.is_directory() {
         if !pipe_mode {
-            fs::create_dir_all(&target).map_err(EggError::CantOpenDestFile)?;
+            let canonical_dest = prepare_dest_dir(dest_dir)?;
+            safe_create_dir(&canonical_dest, &entry.file_name)?;
         }
         return Ok(());
     }
@@ -187,10 +381,11 @@ pub fn extract_entry<R: Read + Seek>(
             return Err(EggError::CorruptedFile);
         }
         if !pipe_mode {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(EggError::CantOpenDestFile)?;
+            let canonical_dest = prepare_dest_dir(dest_dir)?;
+            let (target, _file) = safe_create_file(&canonical_dest, &entry.file_name)?;
+            if let Some(ft) = entry.file_time {
+                set_file_time(&target, ft);
             }
-            fs::File::create(&target).map_err(EggError::CantOpenDestFile)?;
         }
         return Ok(());
     }
@@ -205,13 +400,12 @@ pub fn extract_entry<R: Read + Seek>(
         verify_hmac(&mut archive.reader, entry, auth)?;
     }
 
-    let mut writer: Box<dyn Write> = if pipe_mode {
-        Box::new(io::stdout())
+    let (target_path, mut writer): (Option<PathBuf>, Box<dyn Write>) = if pipe_mode {
+        (None, Box::new(io::stdout()))
     } else {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(EggError::CantOpenDestFile)?;
-        }
-        Box::new(fs::File::create(&target).map_err(EggError::CantOpenDestFile)?)
+        let canonical_dest = prepare_dest_dir(dest_dir)?;
+        let (target, file) = safe_create_file(&canonical_dest, &entry.file_name)?;
+        (Some(target), Box::new(file))
     };
 
     let result = (|| {
@@ -238,14 +432,16 @@ pub fn extract_entry<R: Read + Seek>(
 
     if let Err(e) = result {
         // Don't leave a partial / unverified file on disk.
-        if !pipe_mode {
-            let _ = fs::remove_file(&target);
+        if let Some(ref target) = target_path {
+            let _ = fs::remove_file(target);
         }
         return Err(e);
     }
 
-    if !pipe_mode && let Some(ft) = entry.file_time {
-        set_file_time(&target, ft);
+    if let Some(ref target) = target_path
+        && let Some(ft) = entry.file_time
+    {
+        set_file_time(target, ft);
     }
 
     Ok(())
@@ -331,20 +527,27 @@ fn extract_all_solid<R: Read + Seek>(
     let mut crc_spans: Vec<(u64, u32)> = Vec::new();
     let mut block_reads: Vec<BlockRead> = Vec::new();
 
+    let canonical_dest = if !pipe_mode {
+        Some(prepare_dest_dir(dest_dir)?)
+    } else {
+        None
+    };
+
     for (fi, entry) in entries.iter().enumerate() {
         if entry.is_directory() {
             // Only materialize directory entries that pass the filter; file
             // parents are created on demand by the sink.
-            if !pipe_mode && should_extract(entry, filter) {
-                let dir_path = safe_join(dest_dir, &entry.file_name)?;
-                fs::create_dir_all(&dir_path).map_err(EggError::CantOpenDestFile)?;
+            if let Some(ref cdest) = canonical_dest
+                && should_extract(entry, filter)
+            {
+                safe_create_dir(cdest, &entry.file_name)?;
             }
             continue;
         }
 
-        // Validate the destination path up front so a path-traversal entry fails
-        // cleanly before any decompression happens.
-        let _ = safe_join(dest_dir, &entry.file_name)?;
+        // Validate the destination path up front so a path-traversal or
+        // trailing-slash non-directory entry fails cleanly before decompression.
+        let _ = validate_entry_rel_path(entry)?;
 
         file_spans.push((fi, entry.uncompressed_size));
         for block in &entry.blocks {
@@ -395,13 +598,16 @@ fn extract_all_solid<R: Read + Seek>(
             .map(|b| b.compression_method)
             .unwrap_or(CompressionMethod::Store);
 
-        let total_uncompressed: u64 = crc_spans.iter().map(|(size, _)| *size).sum();
+        let total_uncompressed: u64 = crc_spans
+            .iter()
+            .try_fold(0u64, |acc, &(size, _)| acc.checked_add(size))
+            .ok_or(EggError::CorruptedFile)?;
 
         let mut sink = SolidSink::new(
             &file_spans,
             &crc_spans,
             entries,
-            dest_dir,
+            canonical_dest.as_deref(),
             filter,
             pipe_mode,
         );
@@ -445,35 +651,34 @@ fn extract_all_solid<R: Read + Seek>(
             if !pipe_mode {
                 sink.cleanup();
             }
-            return Err(e);
+            return Err(sink.take_error().unwrap_or(e));
         }
-    } else if !pipe_mode {
+    } else {
         // A solid group with no data blocks at all: every regular entry must be
         // empty, so a nonzero declared size means the blocks were lost.
         if file_spans.iter().any(|&(_, size)| size != 0) {
             return Err(EggError::CorruptedFile);
         }
-        for &(fi, _) in &file_spans {
-            let entry = &entries[fi];
-            if !should_extract(entry, filter) {
-                continue;
+        if let Some(ref cdest) = canonical_dest {
+            for &(fi, _) in &file_spans {
+                let entry = &entries[fi];
+                if !should_extract(entry, filter) {
+                    continue;
+                }
+                let (_path, _file) = safe_create_file(cdest, &entry.file_name)?;
             }
-            let path = safe_join(dest_dir, &entry.file_name)?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(EggError::CantOpenDestFile)?;
-            }
-            fs::File::create(&path).map_err(EggError::CantOpenDestFile)?;
         }
     }
 
     // Apply modification times (the sink already created every file).
-    if !pipe_mode {
+    if let Some(ref cdest) = canonical_dest {
         for entry in entries {
             if entry.is_directory() || !should_extract(entry, filter) {
                 continue;
             }
             if let Some(ft) = entry.file_time {
-                let path = safe_join(dest_dir, &entry.file_name)?;
+                let rel = safe_rel_path(&entry.file_name)?;
+                let path = cdest.join(rel);
                 set_file_time(&path, ft);
             }
         }
@@ -489,7 +694,7 @@ struct SolidSink<'a> {
     file_spans: &'a [(usize, u64)], // (file_idx, uncompressed_size), output tiling
     crc_spans: &'a [(u64, u32)],    // (uncompressed_size, crc32), integrity tiling
     entries: &'a [EggFileEntry],
-    dest_dir: &'a Path,
+    canonical_dest: Option<&'a Path>,
     filter: Option<&'a [String]>,
     pipe_mode: bool,
     file_idx: usize,
@@ -500,6 +705,7 @@ struct SolidSink<'a> {
     crc_written: u64,
     hasher: crc32fast::Hasher,
     created: Vec<PathBuf>,
+    error: Option<EggError>,
 }
 
 impl<'a> SolidSink<'a> {
@@ -507,7 +713,7 @@ impl<'a> SolidSink<'a> {
         file_spans: &'a [(usize, u64)],
         crc_spans: &'a [(u64, u32)],
         entries: &'a [EggFileEntry],
-        dest_dir: &'a Path,
+        canonical_dest: Option<&'a Path>,
         filter: Option<&'a [String]>,
         pipe_mode: bool,
     ) -> Self {
@@ -515,7 +721,7 @@ impl<'a> SolidSink<'a> {
             file_spans,
             crc_spans,
             entries,
-            dest_dir,
+            canonical_dest,
             filter,
             pipe_mode,
             file_idx: 0,
@@ -526,7 +732,12 @@ impl<'a> SolidSink<'a> {
             crc_written: 0,
             hasher: crc32fast::Hasher::new(),
             created: Vec::new(),
+            error: None,
         }
+    }
+
+    fn take_error(&mut self) -> Option<EggError> {
+        self.error.take()
     }
 
     /// Remove every file this sink created, so a mid-stream failure (a bad CRC,
@@ -550,12 +761,17 @@ impl<'a> SolidSink<'a> {
             self.writer = if self.pipe_mode {
                 Some(Box::new(io::stdout()))
             } else {
-                let path = safe_join(self.dest_dir, &entry.file_name)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let file = fs::File::create(&path)?;
+                let cdest = self
+                    .canonical_dest
+                    .ok_or_else(|| io::Error::other("missing canonical destination"))?;
+                let (path, file) = match safe_create_file(cdest, &entry.file_name) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.error = Some(e);
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                    }
+                };
                 self.created.push(path);
                 Some(Box::new(file))
             };
@@ -680,39 +896,50 @@ fn decompress_block<R: Read, W: Write>(
     // Cap output at the block's declared uncompressed size to stop bombs.
     let cs = block.compressed_size as u64;
     let mut w = decompress::LimitWriter::new(writer, block.uncompressed_size as u64);
-    match block.compression_method {
-        CompressionMethod::Store => decompress::store::extract_store(reader, &mut w, cs, crypto),
+    let crc = match block.compression_method {
+        CompressionMethod::Store => decompress::store::extract_store(reader, &mut w, cs, crypto)?,
         CompressionMethod::Deflate => {
-            decompress::deflate::extract_deflate(reader, &mut w, cs, crypto)
+            decompress::deflate::extract_deflate(reader, &mut w, cs, crypto)?
         }
-        CompressionMethod::Bzip2 => decompress::bzip2::extract_bzip2(reader, &mut w, cs, crypto),
+        CompressionMethod::Bzip2 => decompress::bzip2::extract_bzip2(reader, &mut w, cs, crypto)?,
         CompressionMethod::Lzma => decompress::lzma::extract_lzma(
             reader,
             &mut w,
             cs,
             block.uncompressed_size as u64,
             crypto,
-        ),
-        CompressionMethod::Azo => {
-            decompress::azo::extract_azo(reader, &mut w, cs, block.uncompressed_size as u64, crypto)
-        }
-        CompressionMethod::Unknown(n) => Err(EggError::UnknownCompressionMethod(n)),
-    }
+        )?,
+        CompressionMethod::Azo => decompress::azo::extract_azo(
+            reader,
+            &mut w,
+            cs,
+            block.uncompressed_size as u64,
+            crypto,
+        )?,
+        CompressionMethod::Unknown(n) => return Err(EggError::UnknownCompressionMethod(n)),
+    };
+    w.finish()?;
+    Ok(crc)
 }
 
 /// Convert Windows FILETIME to Unix timestamp and set file mtime.
 fn set_file_time(path: &Path, filetime_val: u64) {
-    const EPOCH_DIFF: u64 = 11644473600;
+    const EPOCH_DIFF: i128 = 11_644_473_600;
     const TICKS_PER_SEC: u64 = 10_000_000;
 
-    if filetime_val < EPOCH_DIFF * TICKS_PER_SEC {
+    if filetime_val == 0 {
+        return;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return;
     }
 
-    let unix_secs = (filetime_val / TICKS_PER_SEC).saturating_sub(EPOCH_DIFF);
+    let total_secs = (filetime_val / TICKS_PER_SEC) as i128 - EPOCH_DIFF;
     let nanos = ((filetime_val % TICKS_PER_SEC) * 100) as u32;
-    let ft = filetime::FileTime::from_unix_time(unix_secs as i64, nanos);
-    let _ = filetime::set_file_mtime(path, ft);
+    if let Ok(unix_secs) = i64::try_from(total_secs) {
+        let ft = filetime::FileTime::from_unix_time(unix_secs, nanos);
+        let _ = filetime::set_file_mtime(path, ft);
+    }
 }
 
 #[cfg(test)]
