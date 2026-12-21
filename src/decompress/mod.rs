@@ -23,6 +23,7 @@ impl<W: Write> LimitWriter<W> {
         }
     }
 
+    #[cfg(test)]
     pub fn remaining(&self) -> u64 {
         self.remaining
     }
