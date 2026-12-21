@@ -1,26 +1,28 @@
 //! `unegg`: command-line EGG archive extractor.
 
-use std::fs;
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::ffi::OsString;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use unegg::archive::EggArchive;
-use unegg::extract;
-use unegg::volume::MultiVolumeReader;
+use unegg::archive::{EggArchive, archive_totals};
+use unegg::extract::{self, ExtractOptions, OverwritePolicy};
 
 const USAGE: &str = "\
 Usage: unegg [OPTION]... ARCHIVE [FILE]...
   or:  unegg [OPTION]... - [FILE]...
 
-Extract files from an EGG archive, or list its contents. With no FILE
-operand every file is extracted; otherwise only the named FILEs are.
-A single '-' in place of ARCHIVE reads the archive from standard input.
+Extract files from an EGG archive, list its contents, or test integrity.
+With no FILE operand every file is processed; otherwise only the named
+FILEs are. A single '-' in place of ARCHIVE reads from standard input.
 
   -l, --list            list the archive contents, do not extract
+  -t, --test            test archive integrity, do not write files
   -d, --output-dir=DIR  extract into DIR instead of the current directory
   -p, --pipe            write extracted files to standard output
   -P, --password=PW     decrypt the archive with password PW
+  -f, --force           overwrite existing files (default)
+  -n, --no-clobber      do not overwrite existing files
   -q, --quiet           suppress informational messages
   -h, --help            display this help and exit
   -V, --version         display version information and exit
@@ -29,11 +31,13 @@ Report bugs at <https://github.com/alkegi/unegg/issues>.";
 
 struct Cli {
     list: bool,
+    test: bool,
     pipe: bool,
     quiet: bool,
-    dest_dir: Option<String>,
+    overwrite: OverwritePolicy,
+    dest_dir: Option<PathBuf>,
     password: Option<String>,
-    archive: String,
+    archive: OsString,
     files: Vec<String>,
 }
 
@@ -42,27 +46,61 @@ fn version() -> ! {
     process::exit(0);
 }
 
-fn parse_args() -> Result<Cli, String> {
+fn os_to_string(v: OsString, what: &str) -> Result<String, String> {
+    v.into_string()
+        .map_err(|_| format!("{what} must be valid UTF-8"))
+}
+
+fn parse_args_from<I>(iter: I) -> Result<Cli, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     let mut list = false;
+    let mut test = false;
     let mut pipe = false;
     let mut quiet = false;
-    let mut dest_dir = None;
-    let mut password = None;
-    let mut positional: Vec<String> = Vec::new();
+    let mut overwrite = OverwritePolicy::Overwrite;
+    let mut dest_dir: Option<PathBuf> = None;
+    let mut password: Option<String> = None;
+    let mut positional: Vec<OsString> = Vec::new();
     let mut options_done = false;
 
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if options_done || arg == "-" || !arg.starts_with('-') {
-            positional.push(arg);
+    let mut args = iter.into_iter();
+    while let Some(arg_os) = args.next() {
+        if options_done {
+            positional.push(arg_os);
+            continue;
+        }
+        let Some(arg) = arg_os.to_str() else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::{OsStrExt, OsStringExt};
+                let bytes = arg_os.as_bytes();
+                if let Some(rest) = bytes.strip_prefix(b"--output-dir=") {
+                    dest_dir = Some(PathBuf::from(OsString::from_vec(rest.to_vec())));
+                    continue;
+                }
+                if let Some(rest) = bytes.strip_prefix(b"-d")
+                    && !rest.is_empty()
+                {
+                    dest_dir = Some(PathBuf::from(OsString::from_vec(rest.to_vec())));
+                    continue;
+                }
+            }
+            positional.push(arg_os);
+            continue;
+        };
+
+        if arg == "-" || !arg.starts_with('-') {
+            positional.push(arg_os);
         } else if arg == "--" {
             options_done = true;
         } else if let Some(long) = arg.strip_prefix("--") {
             let (name, inline) = match long.split_once('=') {
-                Some((n, v)) => (n, Some(v.to_string())),
+                Some((n, v)) => (n, Some(OsString::from(v))),
                 None => (long, None),
             };
-            let mut value = |what: &str| {
+            let mut next_os = |what: &str| {
                 inline.clone().map_or_else(
                     || args.next().ok_or(format!("--{name} requires {what}")),
                     Ok,
@@ -70,10 +108,16 @@ fn parse_args() -> Result<Cli, String> {
             };
             match name {
                 "list" => list = true,
+                "test" => test = true,
                 "pipe" => pipe = true,
+                "force" => overwrite = OverwritePolicy::Overwrite,
+                "no-clobber" => overwrite = OverwritePolicy::Skip,
                 "quiet" => quiet = true,
-                "output-dir" => dest_dir = Some(value("a directory")?),
-                "password" => password = Some(value("a password")?),
+                "output-dir" => dest_dir = Some(PathBuf::from(next_os("a directory")?)),
+                "password" => {
+                    let val = next_os("a password")?;
+                    password = Some(os_to_string(val, "password")?);
+                }
                 "help" => {
                     println!("{USAGE}");
                     process::exit(0);
@@ -88,7 +132,10 @@ fn parse_args() -> Result<Cli, String> {
             while i < chars.len() {
                 match chars[i] {
                     'l' => list = true,
+                    't' => test = true,
                     'p' => pipe = true,
+                    'f' => overwrite = OverwritePolicy::Overwrite,
+                    'n' => overwrite = OverwritePolicy::Skip,
                     'q' => quiet = true,
                     'h' => {
                         println!("{USAGE}");
@@ -97,14 +144,21 @@ fn parse_args() -> Result<Cli, String> {
                     'V' => version(),
                     opt @ ('d' | 'P') => {
                         let rest: String = chars[i + 1..].iter().collect();
-                        let val = if rest.is_empty() {
-                            args.next().ok_or(format!("-{opt} requires an argument"))?
-                        } else {
-                            rest
-                        };
                         if opt == 'd' {
-                            dest_dir = Some(val);
+                            let val = if rest.is_empty() {
+                                args.next().ok_or(format!("-{opt} requires an argument"))?
+                            } else {
+                                OsString::from(rest)
+                            };
+                            dest_dir = Some(PathBuf::from(val));
                         } else {
+                            let val = if rest.is_empty() {
+                                let raw =
+                                    args.next().ok_or(format!("-{opt} requires an argument"))?;
+                                os_to_string(raw, "password")?
+                            } else {
+                                rest
+                            };
                             password = Some(val);
                         }
                         break;
@@ -120,19 +174,25 @@ fn parse_args() -> Result<Cli, String> {
         return Err("no archive specified".into());
     }
     let archive = positional.remove(0);
+    let mut files = Vec::with_capacity(positional.len());
+    for f in positional {
+        files.push(os_to_string(f, "file operand")?);
+    }
     Ok(Cli {
         list,
+        test,
         pipe,
         quiet,
+        overwrite,
         dest_dir,
         password,
         archive,
-        files: positional,
+        files,
     })
 }
 
 fn main() {
-    let cli = match parse_args() {
+    let cli = match parse_args_from(std::env::args_os().skip(1)) {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!("unegg: {e}\n{USAGE}");
@@ -143,7 +203,7 @@ fn main() {
     if let Err(e) = run(&cli) {
         // A reader closing the pipe (`unegg -p a.egg f | head`) is a normal stop.
         if cli.pipe
-            && let Some(egg) = e.downcast_ref::<unegg::error::EggError>()
+            && let Some(egg) = e.downcast_ref::<unegg::EggError>()
             && egg.is_broken_pipe()
         {
             return;
@@ -157,37 +217,40 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if cli.archive == "-" {
         let mut data = Vec::new();
         io::stdin().read_to_end(&mut data)?;
-        let reader = io::Cursor::new(data);
-        let mut archive = EggArchive::open(reader)?;
-        return run_archive(&mut archive, cli);
+        let mut archive = EggArchive::from_bytes(data)?;
+        return run_archive(&mut archive, cli, "stdin", true, 1);
     }
 
     let path = Path::new(&cli.archive);
-
-    // Check for multi-volume archive
-    if let Some(mvr) = MultiVolumeReader::try_open(path)? {
-        let vol_count = mvr.volume_count();
-        let mut archive = EggArchive::open(mvr)?;
-        if !cli.quiet && !cli.pipe {
-            eprintln!("split archive: {vol_count} volumes");
-        }
-        return run_archive(&mut archive, cli);
-    }
-
-    let file = fs::File::open(path).map_err(unegg::error::EggError::CantOpenFile)?;
-    let reader = BufReader::new(file);
-    let mut archive = EggArchive::open(reader)?;
-    run_archive(&mut archive, cli)
+    let display_name = path.display().to_string();
+    let mut archive = EggArchive::open_path(path)?;
+    let vol_count = archive.volume_count();
+    run_archive(&mut archive, cli, &display_name, false, vol_count)
 }
 
 fn run_archive<R: Read + Seek>(
     archive: &mut EggArchive<R>,
     cli: &Cli,
+    source_name: &str,
+    is_stdin: bool,
+    vol_count: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let quiet = cli.quiet || cli.pipe;
+
     if cli.list {
+        if !quiet {
+            if archive.is_solid() {
+                eprintln!("[solid archive]");
+            }
+            if vol_count > 1 {
+                eprintln!("[split archive: {vol_count} volumes]");
+            } else if archive.split_info.is_some() {
+                eprintln!("[split archive]");
+            }
+        }
         // A closed pipe (`unegg -l big.egg | head`) is the reader's normal way
         // of saying "enough", not a failure.
-        if let Err(e) = list_archive(archive)
+        if let Err(e) = list_archive(archive, source_name)
             && e.kind() != io::ErrorKind::BrokenPipe
         {
             return Err(e.into());
@@ -195,43 +258,88 @@ fn run_archive<R: Read + Seek>(
         return Ok(());
     }
 
-    let dest_dir = PathBuf::from(cli.dest_dir.as_deref().unwrap_or("."));
-    let pipe_mode = cli.pipe;
+    if !quiet && vol_count > 1 {
+        eprintln!("split archive: {vol_count} volumes");
+    }
 
-    // Prompt for a password when the archive is encrypted and
-    // none was given on the command line. `prompted` owns it for the borrow.
+    // Prompt for a password when the archive is encrypted and none was given on
+    // the command line. Fail fast on stdin `-` without blocking on /dev/tty.
     let prompted: String;
     let password: Option<&str> = if let Some(p) = cli.password.as_deref() {
         Some(p)
-    } else if archive.is_encrypted {
+    } else if archive.is_encrypted() {
+        if is_stdin {
+            return Err("encrypted archive from stdin requires --password".into());
+        }
         prompted = prompt_password(&archive.entries)?;
         Some(prompted.as_str())
     } else {
         None
     };
 
-    if cli.files.is_empty() {
-        extract::extract_all(archive, &dest_dir, password, pipe_mode)?;
-    } else {
-        extract::extract_files(archive, &dest_dir, password, pipe_mode, &cli.files)?;
+    if cli.test {
+        if !cli.files.is_empty() {
+            let filter = cli.files.clone();
+            let indices = extract::resolve_filter_indices(archive, &filter)?;
+            archive.extract_with(password, |entry| {
+                if filter
+                    .iter()
+                    .any(|f| extract::entry_matches_filter(entry, f))
+                {
+                    Ok(Some(Box::new(io::sink())))
+                } else {
+                    Ok(None)
+                }
+            })?;
+            if !quiet {
+                eprintln!("tested {} entries ok", indices.len());
+            }
+        } else {
+            archive.test_all(password)?;
+            if !quiet {
+                eprintln!("tested {} entries ok", archive.len());
+            }
+        }
+        return Ok(());
     }
 
-    if !cli.quiet && !pipe_mode {
-        eprintln!("extracted {} entries", archive.entries.len());
+    if cli.pipe {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let filter = if cli.files.is_empty() {
+            None
+        } else {
+            Some(cli.files.as_slice())
+        };
+        extract::pipe_entries(archive, filter, password, &mut out)?;
+        return Ok(());
+    }
+
+    let dest_dir = cli.dest_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let options = ExtractOptions::new()
+        .password(password)
+        .overwrite(cli.overwrite);
+
+    let extracted_count = if cli.files.is_empty() {
+        archive.extract_all(&dest_dir, &options)?;
+        archive.len()
+    } else {
+        archive.extract_files(&dest_dir, &cli.files, &options)?
+    };
+
+    if !quiet {
+        eprintln!("extracted {extracted_count} entries");
     }
     Ok(())
 }
 
 /// Prompt on the terminal (input not echoed) for the archive password, retrying
 /// up to three times and verifying each attempt before extraction begins.
-fn prompt_password(
-    entries: &[unegg::archive::EggFileEntry],
-) -> Result<String, Box<dyn std::error::Error>> {
+fn prompt_password(entries: &[unegg::EggFileEntry]) -> Result<String, Box<dyn std::error::Error>> {
     for attempt in 1..=3 {
-        // No TTY
         let pw = rpassword::prompt_password("Enter password: ")
             .map_err(|_| "password required (use --password)")?;
-        if unegg::extract::verify_password(entries, &pw)? {
+        if extract::verify_password(entries, &pw)? {
             return Ok(pw);
         }
         eprintln!(
@@ -239,50 +347,62 @@ fn prompt_password(
             if attempt < 3 { ", try again" } else { "" }
         );
     }
-    Err(unegg::error::EggError::InvalidPassword.into())
+    Err(unegg::EggError::InvalidPassword.into())
 }
 
-fn list_archive<R: io::Read + io::Seek>(archive: &EggArchive<R>) -> io::Result<()> {
-    if archive.is_solid {
-        eprintln!("[solid archive]");
-    }
-    if archive.split_info.is_some() {
-        eprintln!("[split archive]");
-    }
-
+fn list_archive<R: io::Read + io::Seek>(archive: &EggArchive<R>, source: &str) -> io::Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    for entry in &archive.entries {
+    writeln!(out, "\nListing archive: {source}")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "Attr  Uncomp Size    Comp Size Method  Date & Time & File Name"
+    )?;
+    writeln!(
+        out,
+        "----- ------------ ------------ ------- ------------------------------------------------"
+    )?;
+
+    for entry in archive.entries() {
         let method = if entry.blocks.is_empty() {
-            "-".to_string()
+            "-"
         } else {
-            entry.blocks[0].compression_method.name().to_string()
+            entry.blocks[0].compression_method.name()
         };
 
-        let enc = if entry.encrypt_info.is_some() {
-            "*"
-        } else {
-            " "
-        };
-
+        let enc = if entry.is_encrypted() { "*" } else { "" };
         let time_str = match entry.file_time {
             Some(ft) => format_filetime(ft),
             None => "                   ".to_string(),
         };
-
-        let dir_marker = if entry.is_directory() { "D" } else { " " };
+        let attr = if entry.is_directory() {
+            "D____"
+        } else {
+            "_____"
+        };
 
         writeln!(
             out,
-            "{dir_marker}{enc} {size:>12}  {method:<7}  {time}  {name}",
-            size = entry.uncompressed_size,
-            method = method,
-            time = time_str,
-            name = entry.file_name,
+            "{attr} {:>12} {:>12} {:<7} {time_str}  {}{enc}",
+            entry.uncompressed_size,
+            entry.compressed_size(),
+            method,
+            entry.file_name,
         )?;
     }
-    Ok(())
+
+    let (total_uncompressed, total_compressed, file_count) = archive_totals(archive.entries());
+    writeln!(
+        out,
+        "----- ------------ ------------ ------- ------------------------------------------------"
+    )?;
+    let plural = if file_count <= 1 { "" } else { "s" };
+    writeln!(
+        out,
+        "      {total_uncompressed:>12} {total_compressed:>12}         Total {file_count} file{plural}"
+    )
 }
 
 fn format_filetime(filetime_val: u64) -> String {
